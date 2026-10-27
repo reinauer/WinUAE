@@ -59,7 +59,7 @@ mount_dir=""
 
 cleanup() {
     if [[ -n "${mount_dir}" && -d "${mount_dir}" ]]; then
-        hdiutil detach "${mount_dir}" -quiet >/dev/null 2>&1 || true
+        "${script_dir}/macos-detach-dmg.sh" "${mount_dir}" || true
         rmdir "${mount_dir}" >/dev/null 2>&1 || true
     fi
 }
@@ -111,7 +111,7 @@ detach_existing_volume_mount() {
     fi
 
     echo "detaching existing ${target_mount} before creating the WinUAE DMG"
-    hdiutil detach "${target_mount}" -quiet
+    "${script_dir}/macos-detach-dmg.sh" "${target_mount}"
     for _ in {1..20}; do
         if [[ ! -e "${target_mount}" ]]; then
             return
@@ -236,8 +236,9 @@ if [[ -f "${volume_icon}" ]] && command -v SetFile >/dev/null 2>&1 && command -v
 fi
 
 sync
-hdiutil detach "${mount_dir}" -quiet
-mount_dir=""
+# The final detach handles its own retries. Keep the EXIT trap for earlier failures.
+trap - EXIT
+"${script_dir}/macos-detach-dmg.sh" "${mount_dir}"
 hdiutil convert "${rw_dmg}" -format UDZO -imagekey zlib-level=9 -o "${final_dmg}" -ov >/dev/null
 
 dmg_codesign_identity="${WINUAE_DMG_CODESIGN_IDENTITY:-${WINUAE_CODESIGN_IDENTITY:-}}"
