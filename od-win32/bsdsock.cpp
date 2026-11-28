@@ -67,7 +67,6 @@ struct bsdsockdata {
 	HANDLE hSockThread;
 	HANDLE hSockReq;
 	HANDLE hSockReqHandled;
-	CRITICAL_SECTION csSigQueueLock;
 	CRITICAL_SECTION SockThreadCS;
 	unsigned int threadid;
 	WSADATA wsbData;
@@ -207,7 +206,6 @@ int init_socket_layer (void)
 			if(bsd->hSockThread == NULL) {
 				WNDCLASS wc;    // Set up an invisible window and dummy wndproc
 
-				InitializeCriticalSection(&bsd->csSigQueueLock);
 				InitializeCriticalSection(&bsd->SockThreadCS);
 				bsd->hSockReq = CreateEvent(NULL, FALSE, FALSE, NULL);
 				bsd->hSockReqHandled = CreateEvent(NULL, FALSE, FALSE, NULL);
@@ -282,7 +280,6 @@ void deinit_socket_layer(void)
 		return;
 	if(bsd->hSockThread) {
 		HANDLE t = bsd->hSockThread;
-		DeleteCriticalSection(&bsd->csSigQueueLock);
 		DeleteCriticalSection(&bsd->SockThreadCS);
 		bsd->hSockThread = NULL;
 		SetEvent (bsd->hSockReq);
@@ -304,16 +301,6 @@ void deinit_socket_layer(void)
 }
 
 #ifdef BSDSOCKET
-
-void locksigqueue(void)
-{
-	EnterCriticalSection(&bsd->csSigQueueLock);
-}
-
-void unlocksigqueue(void)
-{
-	LeaveCriticalSection(&bsd->csSigQueueLock);
-}
 
 // Asynchronous completion notification
 
@@ -339,7 +326,6 @@ int host_sbinit(TrapContext *context, SB)
 	if ((sb->hEvent = CreateEvent(NULL,FALSE,FALSE,NULL)) == NULL)
 		return 0;
 
-	sb->mtable = xcalloc(unsigned int, sb->dtablesize);
 
 	return 1;
 }
@@ -375,10 +361,6 @@ void host_sbcleanup(SB)
 	}
 
 	for (i = sb->dtablesize; i--; ) {
-		if (sb->dtable[i] != INVALID_SOCKET)
-			host_closesocketquick(sb->dtable[i]);
-		sb->dtable[i] = INVALID_SOCKET;
-
 		if (sb->mtable && sb->mtable[i])
 			bsd->asyncsb[(sb->mtable[i] - 0xb000) / 2] = NULL;
 	}
@@ -389,8 +371,6 @@ void host_sbcleanup(SB)
 		sb->sockAbort = INVALID_SOCKET;
 	}
 
-	free(sb->mtable);
-	sb->mtable = NULL;
 }
 
 void host_sbreset(void)
@@ -446,10 +426,7 @@ static void sockmsg(unsigned int msg, WPARAM wParam, LPARAM lParam)
 			// error?
 			if (WSAGETSELECTERROR(lParam)) fmask |= REP_ERROR;
 
-			// notify
-			if (sb->ftable[sdi] & fmask) sb->ftable[sdi] |= fmask << 8;
-
-			addtosigqueue(sb, 1);
+			bsdsock_post_event(sb, sdi, fmask);
 			return;
 		}
 	}
@@ -584,40 +561,6 @@ static void prepamigaaddr(struct sockaddr *realpt, int len)
 }
 
 
-int host_dup2socket(TrapContext *ctx, SB, int fd1, int fd2)
-{
-	SOCKET s1,s2;
-
-	BSDTRACE((_T("dup2socket(%d,%d) -> "),fd1,fd2));
-	fd1++;
-
-	s1 = getsock(ctx, sb, fd1);
-	if (s1 != INVALID_SOCKET) {
-		if (fd2 != -1) {
-			if ((unsigned int) (fd2) >= (unsigned int) sb->dtablesize)  {
-				BSDTRACE ((_T("Bad file descriptor (%d)\n"), fd2));
-				bsdsocklib_seterrno(ctx, sb, 9); /* EBADF */
-			}
-			fd2++;
-			s2 = getsock(ctx, sb, fd2);
-			if (s2 != INVALID_SOCKET) {
-				shutdown(s2,1);
-				closesocket(s2);
-			}
-			setsd(ctx, sb, fd2, s1);
-			BSDTRACE((_T("0\n")));
-			return 0;
-		} else {
-			fd2 = getsd(ctx, sb, 1);
-			setsd(ctx, sb, fd2, s1);
-			BSDTRACE((_T("%d\n"),fd2));
-			return (fd2 - 1);
-		}
-	}
-	BSDTRACE((_T("-1\n")));
-	return -1;
-}
-
 int host_socket(TrapContext *ctx, SB, int af, int type, int protocol)
 {
 	int sd;
@@ -639,6 +582,10 @@ int host_socket(TrapContext *ctx, SB, int af, int type, int protocol)
 		return -1;
 	} else {
 		sd = getsd(ctx, sb,s);
+		if (sd < 0) {
+			closesocket(s);
+			return -1;
+		}
 	}
 
 	sb->ftable[sd-1] = SF_BLOCKING;
@@ -791,6 +738,11 @@ void host_accept(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen
 			BSDTRACE((_T("failed (%d)\n"),sb->sb_errno));
 		} else {
 			sb->resultval = getsd(ctx, sb, s2);
+			if (sb->resultval < 0) {
+				closesocket(s2);
+				ENDBLOCKING;
+				return;
+			}
 			sb->ftable[sb->resultval - 1] = sb->ftable[sd - 1]; // new socket inherits the old socket's properties
 			callfdcallback(ctx, sb, sb->resultval - 1, FDCB_ALLOC);
 			sb->resultval--;

@@ -156,6 +156,7 @@ extern void bsdsocklib_setherrno(TrapContext*, SB, int);
 extern void sockabort (SB);
 
 extern void addtosigqueue (SB, int);
+extern void bsdsock_post_event(SB, int sd, int events);
 extern void removefromsigqueue (SB);
 extern void sigsockettasks (void);
 extern void locksigqueue (void);
@@ -175,7 +176,6 @@ extern void host_sbcleanup (SB);
 extern void host_sbreset (void);
 extern void host_closesocketquick (SOCKET_TYPE);
 
-extern int host_dup2socket (TrapContext *, SB, int, int);
 extern int host_socket (TrapContext *, SB, int, int, int);
 extern uae_u32 host_bind (TrapContext *, SB, uae_u32, uae_u32, uae_u32);
 extern uae_u32 host_listen (TrapContext *, SB, uae_u32, uae_u32);

@@ -93,15 +93,7 @@ static std::mutex bsdsock_mutex;
 
 #define WAITSIGNAL  waitsig (ctx, sb)
 
-/* Sigqueue is unsafe on SMP machines.
- * Temporary work-around.
- */
-#define SETSIGNAL \
-	do { \
-	uae_Signal (sb->ownertask, sb->sigstosend | ((uae_u32) 1) << sb->signal); \
-	sb->dosignal = 1; \
-	} while (0)
-
+#define SETSIGNAL addtosigqueue(sb, 0)
 
 #define SETERRNO    bsdsocklib_seterrno (ctx, sb,mapErrno (errno))
 #define SETHERRNO   bsdsocklib_setherrno (ctx, sb, h_errno)
@@ -125,7 +117,6 @@ uae_u32 bsdthr_WaitSelect (SB);
 uae_u32 bsdthr_Wait (SB);
 void clearsockabort (SB);
 
-static uae_sem_t sem_queue;
 
 /**
  ** Socket Event Monitoring System
@@ -558,8 +549,8 @@ static void mapsockoptvalue(int level, int optname, uae_u32 optval, void *buf, u
 
 STATIC_INLINE int bsd_amigaside_FD_ISSET (int n, uae_u32 set)
 {
-	uae_u32 foo = get_long (set + (n / 32));
-	if (foo & (1 << (n % 32)))
+	uae_u32 foo = get_long (set + 4 * (n / 32));
+	if (foo & (1U << (n % 32)))
 		return 1;
 	return 0;
 }
@@ -573,8 +564,8 @@ STATIC_INLINE void bsd_amigaside_FD_ZERO (uae_u32 set, int nfds)
 
 STATIC_INLINE void bsd_amigaside_FD_SET (int n, uae_u32 set)
 {
-	set = set + (n / 32);
-	put_long (set, get_long (set) | (1 << (n % 32)));
+	set = set + 4 * (n / 32);
+	put_long (set, get_long (set) | (1U << (n % 32)));
 }
 
 static void printSockAddr(struct sockaddr_in* in)
@@ -589,20 +580,6 @@ static void printSockAddr(struct sockaddr_in* in)
  **/
 
 // Post an Amiga signal when a socket event occurs
-static void post_socket_event(struct socketbase* sb, int sd, int event_type)
-{
-	if (!sb || sd < 0) return;
-
-	// Verify socket still has an active event mask: race with SO_EVENTMASK=0
-	if (!(sb->ftable[sd] & REP_ALL)) return;
-
-	// Set the appropriate SET_* flag in ftable
-	sb->ftable[sd] |= (event_type << 8);
-
-	// Signal the Amiga task
-	addtosigqueue(sb, 1);
-}
-
 static int peek_socket(int s)
 {
 	char buf[1];
@@ -812,7 +789,7 @@ static void event_monitor_thread(void* data)
 
 			// Post events to Amiga and clear them from the mask (one-shot delivery)
 			if (events) {
-				post_socket_event(entry.sb, entry.sd, events);
+				bsdsock_post_event(entry.sb, entry.sd, events);
 
 				// Mark these events as fired so we don't post them again until re-enabled
 				// This implements the one-shot behavior required by Amiga apps
@@ -1508,7 +1485,6 @@ int init_socket_layer(void)
 	int result = 0;
 
 	if (currprefs.socket_emu) {
-		uae_sem_init(&sem_queue, 0, 1);
 		return 1;
 	}
 
@@ -1518,17 +1494,6 @@ int init_socket_layer(void)
 void deinit_socket_layer(void)
 {
 	stop_event_monitor();
-	uae_sem_destroy(&sem_queue);
-}
-
-void locksigqueue(void)
-{
-	uae_sem_wait(&sem_queue);
-}
-
-void unlocksigqueue(void)
-{
-	uae_sem_post(&sem_queue);
 }
 
 int host_sbinit (TrapContext *ctx, SB)
@@ -1587,20 +1552,9 @@ void host_sbcleanup (SB)
 	sockabort(sb);           /* unblocks any select() waiting on sockabort[0] */
 	uae_sem_post(&sb->sem);  /* wakes thread if blocked on semaphore instead */
 
-	close_pipe (sb->sockabort[0]);
-	close_pipe (sb->sockabort[1]);
-	for (i = 0; i < sb->dtablesize; i++) {
-		if (sb->dtable[i] != -1) {
-			close_socket(sb->dtable[i]);
-		}
-	}
-
-	/* We need to join with the socket thread to allow the thread to die
-	 * and clean up resources when the underlying thread layer is pthreads.
-	 * Ideally, this shouldn't be necessary, but, for example, when SDL uses
-	 * pthreads, it always creates joinable threads - and we can't do anything
-	 * about that. */
-	uae_wait_thread (thread);
+	uae_wait_thread(thread);
+	close_pipe(sb->sockabort[0]);
+	close_pipe(sb->sockabort[1]);
 	drop_hostent(sb);
 }
 
@@ -1615,40 +1569,6 @@ void sockabort (SB)
 	if (write_pipe (sb->sockabort[1], &chr, sizeof (chr)) != sizeof (chr)) {
 		write_log("sockabort - did not write %zd bytes\n", sizeof(chr));
 	}
-}
-
-int host_dup2socket(TrapContext *ctx, SB, int fd1, int fd2)
-{
-	int s1, s2;
-
-	fd1++;
-
-	s1 = getsock(ctx, sb, fd1);
-	if (s1 != -1) {
-		if (fd2 != -1) {
-			if ((unsigned int) (fd2) >= (unsigned int) sb->dtablesize) {
-				bsdsocklib_seterrno (ctx, sb, 9); /* EBADF */
-				return -1;
-			}
-			fd2++;
-			s2 = getsock(ctx, sb, fd2);
-			if (s2 != -1) {
-				unregister_socket_events(sb, fd2 - 1);
-				close_socket (s2);
-			}
-			setsd (ctx, sb, fd2, dup (s1));
-			return fd2 - 1;
-		} else {
-			fd2 = getsd (ctx, sb, 1);
-			if (fd2 != -1) {
-				setsd (ctx, sb, fd2, dup (s1));
-				return (fd2 - 1);
-			} else {
-				return -1;
-			}
-		}
-	}
-	return -1;
 }
 
 int host_socket(TrapContext *ctx, SB, int af, int type, int protocol)
@@ -1679,7 +1599,7 @@ int host_socket(TrapContext *ctx, SB, int af, int type, int protocol)
 		setsockopt (s, SOL_SOCKET, SO_REUSEADDR, (const char*)&arg, sizeof(arg));
 	}
 
-	sb->ftable[sd-1] = SF_BLOCKING;
+	sb->ftable[sd-1] = SF_BLOCKING | (type == SOCK_DGRAM ? SF_DGRAM : 0);
 	write_log("socket returns Amiga %d, NativeSide %d\n", sd - 1, s);
 	return sd - 1;
 }
@@ -2284,17 +2204,14 @@ int host_CloseSocket(TrapContext *ctx, SB, int sd)
 		return -1;
 	}
 
-	/*
-	if (checksd (sb, sd + 1) == 1) {
-	return 0;
-	}
-	*/
 	write_log("CloseSocket Amiga: %d, NativeSide %d\n", sd, s);
 
 	// Unregister from event monitoring if registered
 	unregister_socket_events(sb, sd);
 	// Clear pending event flags to prevent stale GetSocketEvents on fd reuse
 	sb->ftable[sd] &= ~SET_ALL;
+	if (checksd(ctx, sb, sd + 1))
+		return 0;
 
 	retval = close_socket (s);
 	SETERRNO;
