@@ -36,6 +36,7 @@
 #include "native2amiga.h"
 #include "bsdsocket.h"
 #include "bsdsocket_results.h"
+#include "bsdsocket_host.h"
 #include "uae.h"
 
 #include <sys/types.h>
@@ -339,211 +340,6 @@ static int mapsockoptname (int level, int optname)
 	default:
 		write_log("Unknown level %d\n", level);
 		return -1;
-	}
-}
-
-/*
- * IPv4 multicast options don't take a 32-bit integer: struct in_addr and
- * struct ip_mreq hold addresses in network byte order, and the TTL and loop
- * flags are a u_char (an int is accepted too). Returns the argument size, or
- * 0 for any other option.
- */
-static int ip_multicast_option_size(int level, int optname)
-{
-	if (level != IPPROTO_IP)
-		return 0;
-	switch (optname) {
-	case IP_MULTICAST_TTL:
-	case IP_MULTICAST_LOOP:
-		return 1;
-	case IP_MULTICAST_IF:
-		return 4;
-	case IP_ADD_MEMBERSHIP:
-	case IP_DROP_MEMBERSHIP:
-		return 8;
-	default:
-		return 0;
-	}
-}
-
-/*
- * Map amiga (s|g)etsockopt return value into the correct form
- */
-static void mapsockoptreturn(int level, int optname, uae_u32 optval, void *buf, socklen_t len)
-{
-	switch (level) {
-
-	case SOL_SOCKET:
-		switch (optname) {
-		case SO_DEBUG:
-		case SO_ACCEPTCONN:
-		case SO_REUSEADDR:
-		case SO_KEEPALIVE:
-		case SO_DONTROUTE:
-		case SO_BROADCAST:
-#ifdef SO_USELOOPBACK
-		case SO_USELOOPBACK:
-#endif
-		case SO_LINGER:
-		case SO_OOBINLINE:
-#ifdef SO_REUSEPORT
-		case SO_REUSEPORT:
-#endif
-		case SO_SNDBUF:
-		case SO_RCVBUF:
-		case SO_SNDLOWAT:
-		case SO_RCVLOWAT:
-		case SO_SNDTIMEO:
-		case SO_RCVTIMEO:
-		case SO_TYPE:
-			put_long (optval, *(int *)buf);
-			break;
-
-		case SO_ERROR:
-			write_log("New errno is %d\n", mapErrno(*(int *)buf));
-			put_long (optval, mapErrno(*(int *)buf));
-			break;
-		default:
-			break;
-		}
-		break;
-
-	case IPPROTO_IP:
-		switch (optname) {
-		case IP_OPTIONS:
-		case IP_HDRINCL:
-		case IP_TOS:
-		case IP_TTL:
-		case IP_RECVOPTS:
-		//case IP_RECVRETOPTS:
-		//case IP_RETOPTS:
-			put_long (optval, *(int *)buf);
-			break;
-
-		case IP_MULTICAST_IF:
-			// struct in_addr, already in network byte order
-			for (socklen_t i = 0; i < 4 && i < len; i++)
-				put_byte (optval + i, ((uae_u8 *)buf)[i]);
-			break;
-
-		case IP_MULTICAST_TTL:
-		case IP_MULTICAST_LOOP:
-			// the host returns a u_char or an int, matching the length asked for
-			if (len < sizeof(int))
-				put_byte (optval, *(uae_u8 *)buf);
-			else
-				put_long (optval, *(int *)buf);
-			break;
-
-		default:
-			break;
-		}
-		break;
-
-	case IPPROTO_TCP:
-		switch (optname) {
-		case TCP_NODELAY:
-		case TCP_MAXSEG:
-			put_long (optval,*(int *)buf);
-			break;
-
-		default:
-			break;
-		}
-		break;
-
-	default:
-		break;
-	}
-}
-
-/*
- * Map amiga (s|g)etsockopt value from amiga to the appropriate value
- */
-static void mapsockoptvalue(int level, int optname, uae_u32 optval, void *buf, uae_u32 len)
-{
-	switch (level) {
-
-	case SOL_SOCKET:
-		switch (optname) {
-		case SO_DEBUG:
-		case SO_ACCEPTCONN:
-		case SO_REUSEADDR:
-		case SO_KEEPALIVE:
-		case SO_DONTROUTE:
-		case SO_BROADCAST:
-#ifdef SO_USELOOPBACK
-		case SO_USELOOPBACK:
-#endif
-		case SO_LINGER:
-		case SO_OOBINLINE:
-#ifdef SO_REUSEPORT
-		case SO_REUSEPORT:
-#endif
-		case SO_SNDBUF:
-		case SO_RCVBUF:
-		case SO_SNDLOWAT:
-		case SO_RCVLOWAT:
-		case SO_SNDTIMEO:
-		case SO_RCVTIMEO:
-		case SO_TYPE:
-		case SO_ERROR:
-			*((int *)buf) = get_long (optval);
-			break;
-		default:
-			break;
-		}
-		break;
-
-	case IPPROTO_IP:
-		switch (optname) {
-		case IP_OPTIONS:
-		case IP_HDRINCL:
-		case IP_TOS:
-		case IP_TTL:
-		case IP_RECVOPTS:
-		//case IP_RECVRETOPTS:
-		//case IP_RETOPTS:
-			*((int *)buf) = get_long (optval);
-			break;
-
-		case IP_MULTICAST_IF:
-		case IP_ADD_MEMBERSHIP:
-		case IP_DROP_MEMBERSHIP:
-			// struct in_addr / struct ip_mreq, already in network byte order;
-			// buf holds len bytes, a short one is left for the host to reject
-			for (uae_u32 i = 0; i < (uae_u32)ip_multicast_option_size(level, optname) && i < len; i++)
-				((uae_u8 *)buf)[i] = get_byte (optval + i);
-			break;
-
-		case IP_MULTICAST_TTL:
-		case IP_MULTICAST_LOOP:
-			// a u_char, or an int
-			if (len < sizeof(uae_u32))
-				*(uae_u8 *)buf = get_byte (optval);
-			else
-				*((int *)buf) = get_long (optval);
-			break;
-
-		default:
-			break;
-		}
-		break;
-
-	case IPPROTO_TCP:
-		switch (optname) {
-		case TCP_NODELAY:
-		case TCP_MAXSEG:
-			*((int *)buf) = get_long (optval);
-			break;
-
-		default:
-			break;
-		}
-		break;
-
-	default:
-		break;
 	}
 }
 
@@ -1604,35 +1400,29 @@ int host_socket(TrapContext *ctx, SB, int af, int type, int protocol)
 	return sd - 1;
 }
 
-uae_u32 host_bind(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen)
+int host_socket_address(TrapContext *ctx, SB, SOCKET_TYPE s,
+	bsdsock_address *value, bsdsock_address_operation operation)
 {
-	uae_u32 success = 0;
-	struct sockaddr_in addr{};
-	int len = sizeof (struct sockaddr_in);
-	int s;
-
-	s = getsock(ctx, sb, sd + 1);
-	if (s == -1) {
-		sb->resultval = -1;
-		bsdsocklib_seterrno (ctx, sb, 9); /* EBADF */
+	struct sockaddr_in address = {};
+	address.sin_family = AF_INET;
+	address.sin_port = htons(value->port);
+	address.sin_addr.s_addr = htonl(value->address);
+	socklen_t length = sizeof(address);
+	int result;
+	if (operation == BSDADDR_BIND)
+		result = bind(s, (struct sockaddr*)&address, length);
+	else if (operation == BSDADDR_LOCAL)
+		result = getsockname(s, (struct sockaddr*)&address, &length);
+	else
+		result = getpeername(s, (struct sockaddr*)&address, &length);
+	if (result < 0) {
+		SETERRNO;
 		return -1;
 	}
-
-	write_log("bind(%u[%d], 0x%x, %u) -> ", sd, s, name, namelen);
-	copysockaddr_a2n (&addr, name, namelen);
-	printSockAddr (&addr);
-	if ((success = ::bind (s, (struct sockaddr *)&addr, len)) != (uae_u32)0) {
-		SETERRNO;
-		// Improved error logging
-		write_log("failed (%d: %s)\n", sb->sb_errno, strerror(errno));
-		// Special message for privileged ports
-		if (errno == EACCES && ntohs(addr.sin_port) < 1024) {
-			write_log("bind() failed: Port %d is privileged (<1024), requires root privileges.\n", ntohs(addr.sin_port));
-		}
-	} else {
-		write_log("OK\n");
-	}
-	return success;
+	value->family = 2;
+	value->port = ntohs(address.sin_port);
+	value->address = ntohl(address.sin_addr.s_addr);
+	return 0;
 }
 
 uae_u32 host_listen(TrapContext *ctx, SB, uae_u32 sd, uae_u32 backlog)
@@ -1832,248 +1622,62 @@ uae_u32 host_shutdown(SB, uae_u32 sd, uae_u32 how)
 	return -1;
 }
 
-void host_setsockopt(SB, uae_u32 sd, uae_u32 level, uae_u32 optname, uae_u32 optval, uae_u32 len)
+int host_socket_events(TrapContext *ctx, SB, int sd, SOCKET_TYPE s, int events)
 {
-	TrapContext* ctx = sb->context;
-	int s = getsock(ctx, sb, sd + 1);
-	void* buf = NULL;
-	struct linger sl;
-	struct timeval timeout;
-
-	if (s == INVALID_SOCKET) {
-		sb->resultval = -1;
-		bsdsocklib_seterrno(ctx, sb, 9); /* EBADF */
-		return;
-	}
-
-	// Handle SO_EVENTMASK (0x2001) - Amiga-specific async event notification
-	// Must be checked BEFORE mapsockoptname validation since it's not in the mapping table
-	// Level 0xFFFF is Amiga's SOL_SOCKET value
-	if (level == 0xFFFF && optname == 0x2001) {
-		uae_u32 eventflags = 0;
-		if (optval && len >= 4) {
-			eventflags = get_long(optval);
-		}
-
-		// Fix for dynAMIte and other apps that rely on implicit Writability after Connect:
-		if (eventflags & REP_CONNECT) {
-			eventflags |= REP_WRITE;
-			write_log("BSDSOCK: Force-enabled REP_WRITE for socket %d (requested mask 0x%x -> 0x%x)\n", sd, get_long(optval), eventflags);
-		}
-
-		BSDTRACE((_T("BSDSOCK: SO_EVENTMASK called for socket %d, eventflags=0x%x\n"), sd, eventflags));
-
-		// Store event mask in ftable (using lower bits)
-		sb->ftable[sd] = (sb->ftable[sd] & ~REP_ALL) | (eventflags & REP_ALL);
-
-		// Register or unregister with event monitor
-		if (eventflags & REP_ALL) {
-			// Register socket for event monitoring
-			register_socket_events(sb, sd, s, eventflags & REP_ALL);
-		} else {
-			// Unregister socket from event monitoring
-			unregister_socket_events(sb, sd);
-			// Clear pending SET_* flags to prevent stale events on fd reuse
-			sb->ftable[sd] &= ~SET_ALL;
-		}
-
-		sb->resultval = 0;
-		return;
-	}
-
-	// Now map the level and option name
-	int nativelevel = mapsockoptlevel(level);
-	int nativeoptname = mapsockoptname(nativelevel, optname);
-
-	// Prevent invalid setsockopt calls
-	if (nativeoptname == -1) {
-		write_log("host_setsockopt: Invalid option 0x%x for level %d (native level %d), not calling setsockopt.\n", optname, level, nativelevel);
-		sb->resultval = -1;
-		errno = EINVAL;
-		SETERRNO;
-		return;
-	}
-
-	if (optval) {
-		/* the option mapping reads and writes a whole int */
-		buf = calloc(1, len < sizeof(int) ? sizeof(int) : len);
-		if (buf == NULL) {
-			sb->resultval = -1;
-			bsdsocklib_seterrno(ctx, sb, 12); // ENOMEM
-			return;
-		}
-		if (nativeoptname == SO_LINGER) {
-			sl.l_onoff = get_long(optval);
-			sl.l_linger = get_long(optval + 4);
-		}
-		else if (nativeoptname == SO_RCVTIMEO || nativeoptname == SO_SNDTIMEO) {
-			timeout.tv_sec = get_long(optval);
-			timeout.tv_usec = get_long(optval + 4);
-		}
-		else {
-			mapsockoptvalue(nativelevel, nativeoptname, optval, buf, len);
-		}
-	}
-	if (nativeoptname == SO_RCVTIMEO || nativeoptname == SO_SNDTIMEO) {
-		sb->resultval = setsockopt(s, nativelevel, nativeoptname, (const char*)&timeout, sizeof(timeout));
-	}
-	else if (nativeoptname == SO_LINGER) {
-		sb->resultval = setsockopt(s, nativelevel, nativeoptname, (const char*)&sl, sizeof(sl));
-	}
-	else {
-		sb->resultval = setsockopt(s, nativelevel, nativeoptname, (const char*)buf, len);
-	}
-	if (buf)
-		free(buf);
-	SETERRNO;
-
-	write_log("setsockopt: sock %d, level %d, 'name' %d(%d), len %d -> %d, %d\n",
-		s, level, optname, nativeoptname, len,
-		sb->resultval, errno);
+	if (events)
+		register_socket_events(sb, sd, s, events);
+	else
+		unregister_socket_events(sb, sd);
+	return 0;
 }
 
-uae_u32 host_getsockopt(TrapContext* ctx, SB, uae_u32 sd, uae_u32 level, uae_u32 optname, uae_u32 optval, uae_u32 optlen)
+int host_socket_option(TrapContext *ctx, SB, SOCKET_TYPE s,
+	uae_u32 level, uae_u32 name, bsdsock_option *option, bool get)
 {
-	socklen_t len = 0;
-	int r;
-	int s;
 	int nativelevel = mapsockoptlevel(level);
-	int nativeoptname = mapsockoptname(nativelevel, optname);
-	void* buf = NULL;
-	struct linger sl;
-	struct timeval timeout;
-
-	s = getsock(ctx, sb, sd + 1);
-
-	if (s == INVALID_SOCKET) {
-		bsdsocklib_seterrno(ctx, sb, 9); /* EBADF */
+	int nativeopt = mapsockoptname(nativelevel, name);
+	if (nativeopt < 0) {
+		bsdsocklib_seterrno(ctx, sb, 42); /* ENOPROTOOPT */
 		return -1;
 	}
-
-	// Handle SO_EVENTMASK (0x2001) - Amiga-specific, no host equivalent
-	if (level == 0xFFFF && optname == 0x2001) {
-		if (optval && optlen) {
-			int mask = sb->ftable[sd] & REP_ALL;
-			put_long(optval, mask);
-			put_long(optlen, 4);
-		}
-		bsdsocklib_seterrno(ctx, sb, 0);
-		sb->resultval = 0;
-		return 0;
+	int value = option->value[0];
+	unsigned char byte = value;
+	struct linger linger = { (int)option->value[0], (int)option->value[1] };
+	struct timeval timeout = { (time_t)option->value[0], (suseconds_t)option->value[1] };
+	void *data = &value;
+	socklen_t length = sizeof(value);
+	switch (option->kind) {
+	case BSDOPT_BYTE: data = &byte; length = sizeof(byte); break;
+	case BSDOPT_BYTES: data = option->bytes; length = option->length; break;
+	case BSDOPT_LINGER: data = &linger; length = sizeof(linger); break;
+	case BSDOPT_TIMEVAL: data = &timeout; length = sizeof(timeout); break;
+	default: break;
 	}
-
-	if (optlen) {
-		len = get_long(optlen);
-		/* the option mapping reads and writes a whole int */
-		buf = calloc(1, len < sizeof(int) ? sizeof(int) : len);
-		if (buf == NULL) {
-			return -1;
-		}
+	int result = get ? getsockopt(s, nativelevel, nativeopt, data, &length) :
+		setsockopt(s, nativelevel, nativeopt, data, length);
+	if (result < 0) {
+		SETERRNO;
+		return -1;
 	}
-
-	if (nativeoptname == SO_RCVTIMEO || nativeoptname == SO_SNDTIMEO) {
-		len = sizeof(timeout);
-		r = getsockopt(s, nativelevel, nativeoptname, (char*)&timeout, &len);
-	}
-	else if (nativeoptname == SO_LINGER) {
-		len = sizeof(sl);
-		r = getsockopt(s, nativelevel, nativeoptname, (char*)&sl, &len);
-	}
-	else {
-		r = getsockopt(s, nativelevel, nativeoptname, optval ? (char*)buf : NULL, optlen ? &len : NULL);
-	}
-
-	// Write back Amiga-appropriate optlen for size-mismatched types
-	if (r == 0 && optlen) {
-		if (nativeoptname == SO_RCVTIMEO || nativeoptname == SO_SNDTIMEO) {
-			len = 8; // Amiga sizeof(struct timeval) = 4+4
-		} else if (nativeoptname == SO_LINGER) {
-			len = 8; // Amiga sizeof(struct linger) = 4+4
+	if (get) {
+		switch (option->kind) {
+		case BSDOPT_BYTE: option->value[0] = byte; break;
+		case BSDOPT_BYTES: option->length = length; break;
+		case BSDOPT_LINGER:
+			option->value[0] = linger.l_onoff;
+			option->value[1] = linger.l_linger;
+			break;
+		case BSDOPT_TIMEVAL:
+			option->value[0] = timeout.tv_sec;
+			option->value[1] = timeout.tv_usec;
+			break;
+		default:
+			option->value[0] = nativelevel == SOL_SOCKET && nativeopt == SO_ERROR ?
+				mapErrno(value) : value;
+			break;
 		}
 	}
-
-	if (optlen)
-		put_long(optlen, len);
-
-	SETERRNO;
-	write_log("getsockopt: sock AmigaSide %d NativeSide %d, level %d, 'name' %x(%d), len %d -> %d, %d\n",
-		sd, s, level, optname, nativeoptname, len, r, errno);
-
-	if (optval) {
-		if (r == 0) {
-			if (nativeoptname == SO_RCVTIMEO || nativeoptname == SO_SNDTIMEO) {
-				put_long(optval, timeout.tv_sec);
-				put_long(optval + 4, timeout.tv_usec);
-			}
-			else if (nativeoptname == SO_LINGER) {
-				put_long(optval, sl.l_onoff);
-				put_long(optval + 4, sl.l_linger);
-			}
-			else {
-				mapsockoptreturn(nativelevel, nativeoptname, optval, buf, len);
-			}
-		}
-	}
-
-	if (buf != NULL)
-		free(buf);
-	return r;
-}
-
-uae_u32 host_getsockname(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen)
-{
-	int s;
-	socklen_t len = sizeof (struct sockaddr_in);
-	struct sockaddr_in addr{};
-
-	write_log("getsockname(%u, 0x%x, %u) -> ", sd, name, len);
-
-	s = getsock(ctx, sb, sd + 1);
-
-	if (s != INVALID_SOCKET) {
-		if (getsockname (s, (struct sockaddr *)&addr, &len)) {
-			SETERRNO;
-			write_log("failed (%d)\n", sb->sb_errno);
-		} else {
-			int a_nl;
-			write_log("okay\n");
-			a_nl = get_long (namelen);
-			copysockaddr_n2a (name, &addr, a_nl);
-			if (a_nl > 16)
-				put_long (namelen, 16);
-			return 0;
-		}
-	}
-
-	return -1;
-}
-
-uae_u32 host_getpeername(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen)
-{
-	int s;
-	socklen_t len = sizeof (struct sockaddr_in);
-	struct sockaddr_in addr{};
-
-	write_log("getpeername(%u, 0x%x, %u) -> ", sd, name, len);
-
-	s = getsock(ctx, sb, sd + 1);
-
-	if (s != INVALID_SOCKET) {
-		if (getpeername (s, (struct sockaddr *)&addr, &len)) {
-			SETERRNO;
-			write_log("failed (%d)\n", sb->sb_errno);
-		} else {
-			int a_nl;
-			write_log("okay\n");
-			a_nl = get_long (namelen);
-			copysockaddr_n2a (name, &addr, a_nl);
-			if (a_nl > 16)
-				put_long (namelen, 16);
-			return 0;
-		}
-	}
-
-	return -1;
+	return 0;
 }
 
 uae_u32 host_IoctlSocket(TrapContext *ctx, SB, uae_u32 sd, uae_u32 request, uae_u32 arg)

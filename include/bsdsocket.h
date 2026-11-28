@@ -183,7 +183,7 @@ extern void host_accept (TrapContext *, SB, uae_u32, uae_u32, uae_u32);
 extern void host_sendto (TrapContext *, SB, uae_u32, uae_u32, uae_u8*, uae_u32, uae_u32, uae_u32, uae_u32);
 extern void host_recvfrom (TrapContext *, SB, uae_u32, uae_u32, uae_u8*, uae_u32, uae_u32, uae_u32, uae_u32);
 extern uae_u32 host_shutdown (SB, uae_u32, uae_u32);
-extern void host_setsockopt (SB, uae_u32, uae_u32, uae_u32, uae_u32, uae_u32);
+extern void host_setsockopt (TrapContext *, SB, uae_u32, uae_u32, uae_u32, uae_u32, uae_u32);
 extern uae_u32 host_getsockopt (TrapContext *, SB, uae_u32, uae_u32, uae_u32, uae_u32, uae_u32);
 extern uae_u32 host_getsockname (TrapContext *, SB, uae_u32, uae_u32, uae_u32);
 extern uae_u32 host_getpeername (TrapContext *, SB, uae_u32, uae_u32, uae_u32);

@@ -28,6 +28,7 @@
 #include "traps.h"
 #include "bsdsocket.h"
 #include "bsdsocket_results.h"
+#include "bsdsocket_host.h"
 
 #include "threaddep/thread.h"
 #include "registry.h"
@@ -613,35 +614,29 @@ int host_socket(TrapContext *ctx, SB, int af, int type, int protocol)
 	return sd-1;
 }
 
-uae_u32 host_bind(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen)
+int host_socket_address(TrapContext *ctx, SB, SOCKET_TYPE s,
+	bsdsock_address *value, bsdsock_address_operation operation)
 {
-	uae_char buf[MAXADDRLEN];
-	uae_u32 success = 0;
-	SOCKET s;
-
-	sd++;
-	BSDTRACE((_T("bind(%d,0x%x,%d) -> "),sd, name, namelen));
-	s = getsock(ctx, sb, sd);
-
-	if (s != INVALID_SOCKET) {
-		if (namelen <= sizeof buf) {
-			if (!addr_valid (_T("host_bind"), name, namelen))
-				return 0;
-			memcpy(buf, get_real_address (name), namelen);
-
-			// some Amiga programs set this field to bogus values
-			prephostaddr((SOCKADDR_IN *)buf);
-
-			if ((success = bind(s,(struct sockaddr *)buf, namelen)) != 0) {
-				SETERRNO;
-				BSDTRACE((_T("failed (%d)\n"),sb->sb_errno));
-			} else
-				BSDTRACE((_T("OK\n")));
-		} else
-			write_log (_T("BSDSOCK: ERROR - Excessive namelen (%d) in bind()!\n"), namelen);
+	struct sockaddr_in address = {};
+	address.sin_family = AF_INET;
+	address.sin_port = htons(value->port);
+	address.sin_addr.s_addr = htonl(value->address);
+	int length = sizeof(address);
+	int result;
+	if (operation == BSDADDR_BIND)
+		result = bind(s, (struct sockaddr*)&address, length);
+	else if (operation == BSDADDR_LOCAL)
+		result = getsockname(s, (struct sockaddr*)&address, &length);
+	else
+		result = getpeername(s, (struct sockaddr*)&address, &length);
+	if (result < 0) {
+		SETERRNO;
+		return -1;
 	}
-
-	return success;
+	value->family = 2;
+	value->port = ntohs(address.sin_port);
+	value->address = ntohl(address.sin_addr.s_addr);
+	return 0;
 }
 
 uae_u32 host_listen(TrapContext *ctx, SB, uae_u32 sd, uae_u32 backlog)
@@ -1386,232 +1381,82 @@ uae_u32 host_shutdown(SB, uae_u32 sd, uae_u32 how)
 	return -1;
 }
 
-/*
- * struct in_addr (IP_MULTICAST_IF) and struct ip_mreq (IP_ADD_MEMBERSHIP,
- * IP_DROP_MEMBERSHIP) hold addresses in network byte order, so they are
- * copied byte for byte, not as 32-bit integers.
- */
-static bool is_ip_multicast_address_option(uae_u32 level, uae_u32 optname)
+int host_socket_events(TrapContext *ctx, SB, int sd, SOCKET_TYPE s, int events)
 {
-	return level == IPPROTO_IP && (optname == IP_MULTICAST_IF || optname == IP_ADD_MEMBERSHIP || optname == IP_DROP_MEMBERSHIP);
-}
-
-void host_setsockopt(SB, uae_u32 sd, uae_u32 level, uae_u32 optname, uae_u32 optval, uae_u32 len)
-{
-	TrapContext *ctx = NULL;
-	SOCKET s;
-	uae_char buf[MAXADDRLEN];
-	uae_u32 i;
-
-	BSDTRACE((_T("setsockopt(%d,%d,0x%x,0x%x[0x%x],%d) -> "),sd,(short)level,optname,optval,get_long(optval),len));
-	sd++;
-	s = getsock(ctx, sb,sd);
-
-	if (s != INVALID_SOCKET) {
-		if (len > sizeof buf) {
-			write_log (_T("BSDSOCK: WARNING - Excessive optlen in setsockopt() (%d)\n"), len);
-			len = sizeof buf;
-		}
-
-		if (level == IPPROTO_IP && optname == IP_HDRINCL) { // IP_HDRINCL emulated by icmp.dll
-			sb->resultval = 0;
-			return;
-		}
-
-		if (is_ip_multicast_address_option(level, optname)) {
-			for (i = 0; i < len; i++)
-				buf[i] = get_byte(optval + i);
-		} else {
-			for (i = 0; i < len / 4; i++) {
-				((long*)buf)[i] = get_long(optval + i * 4);
-			}
-			if (len - i == 2)
-				((long*)buf)[i] = get_word(optval + i * 4);
-			else if (len - i == 1)
-				((long*)buf)[i] = get_byte(optval + i * 4);
-		}
-
-		/* timeval -> milliseconds */
-		if (level == SOL_SOCKET && (optname == SO_SNDTIMEO || optname == SO_RCVTIMEO)) {
-			uae_u32 millis = ((long*)buf)[0] * 1000 + ((long*)buf)[1] / 1000;
-			((long*)buf)[0] = millis;
-			len = 4;
-		}
-
-		// handle SO_EVENTMASK
-		if (level == SOL_SOCKET && optname == 0x2001) {
-			long wsbevents = 0;
-			uae_u32 eventflags = get_long (optval);
-
-			sb->ftable[sd-1] = (sb->ftable[sd-1] & ~REP_ALL) | (eventflags & REP_ALL);
-
-			if (eventflags & REP_ACCEPT)
-				wsbevents |= FD_ACCEPT;
-			if (eventflags & REP_CONNECT)
-				wsbevents |= FD_CONNECT;
-			if (eventflags & REP_OOB)
-				wsbevents |= FD_OOB;
-			if (eventflags & REP_READ)
-				wsbevents |= FD_READ;
-			if (eventflags & REP_WRITE)
-				wsbevents |= FD_WRITE;
-			if (eventflags & REP_CLOSE)
-				wsbevents |= FD_CLOSE;
-
-			if (sb->mtable[sd-1] || (sb->mtable[sd-1] = allocasyncmsg(ctx, sb,sd,s))) {
-				WSAAsyncSelect(s,hWndSelector ? hAmigaSockWnd : bsd->hSockWnd,sb->mtable[sd-1],wsbevents);
-				sb->resultval = 0;
-			} else
-				sb->resultval = -1;
-		} else {
-			sb->resultval = setsockopt(s,level,optname,buf,len);
-		}
-
-		if (!sb->resultval) {
-			BSDTRACE((_T("OK\n")));
-			return;
-		} else
-			SETERRNO;
-
-		BSDTRACE((_T("failed (%d)\n"),sb->sb_errno));
-	}
-}
-
-uae_u32 host_getsockopt(TrapContext *ctx, SB, uae_u32 sd, uae_u32 level, uae_u32 optname, uae_u32 optval, uae_u32 optlen)
-{
-	SOCKET s;
-	uae_char buf[MAXADDRLEN];
-	int len = sizeof buf;
-	uae_u32 outlen;
-
-	if (optval)
-		outlen = get_long (optlen);
-	else
-		outlen = 0;
-
-	BSDTRACE((_T("getsockopt(%d,%d,0x%x,0x%x,0x%x[%d]) -> "),sd,(short)level,optname,optval,optlen,outlen));
-	sd++;
-	s = getsock(ctx, sb,sd);
-
-	if (s != INVALID_SOCKET) {
-		if (!getsockopt(s,level,optname,buf,&len)) {
-			BSDTRACE((_T("0x%x, %d -> "), *((long*)buf), len));
-			uae_u32 outcnt = 0;
-			if (outlen) {
-				if (level == SOL_SOCKET && (optname == SO_SNDTIMEO || optname == SO_RCVTIMEO)) {
-					/* long milliseconds -> timeval */
-					uae_u32 millis = *((long*)buf);
-					((long*)buf)[0] = millis / 1000; /* secs */
-					((long*)buf)[1] = (millis % 1000) * 1000; /* usecs */
-					len = 8;
-				}
-				// len can equal 1 */
-				if (is_ip_multicast_address_option(level, optname)) {
-					for (int i = 0; i < len && outlen > 0; i++, outlen--)
-						put_byte(optval + outcnt++, buf[i]);
-				} else {
-					for (int i = 0; i < len; i += 4) {
-						uae_u32 v;
-						if (len - i >= 4)
-							v = *((long*)(buf + i));
-						else if (len - i >= 2)
-							v = *((short*)(buf + i));
-						else
-							v = buf[i];
-						if (outlen >= 4) {
-							put_long(optval + outcnt, v);
-							outlen -= 4;
-							outcnt += 4;
-						} else if (outlen >= 2) {
-							put_word(optval + outcnt, v);
-							outlen -= 2;
-							outcnt += 2;
-						} else if (outlen > 0) {
-							put_byte(optval + outcnt, v);
-							outlen -= 1;
-							outcnt += 1;
-						}
-					}
-				}
-				put_long (optlen,outcnt);
-			}
-			BSDTRACE((_T("OK (%d,0x%x)\n"),outcnt,get_long(optval)));
-			return 0;
-		} else {
-			SETERRNO;
-			BSDTRACE((_T("failed (%d)\n"),sb->sb_errno));
-		}
-	}
-
-	return -1;
-}
-
-uae_u32 host_getsockname(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen)
-{
-	SOCKET s;
-	int len;
-	struct sockaddr *rp_name;
-
-	sd++;
-	if (!addr_valid (_T("host_getsockname1"), namelen, 4))
+	long nativeevents = 0;
+	if (events & REP_ACCEPT) nativeevents |= FD_ACCEPT;
+	if (events & REP_CONNECT) nativeevents |= FD_CONNECT;
+	if (events & REP_OOB) nativeevents |= FD_OOB;
+	if (events & REP_READ) nativeevents |= FD_READ;
+	if (events & REP_WRITE) nativeevents |= FD_WRITE;
+	if (events & REP_CLOSE) nativeevents |= FD_CLOSE;
+	if (!sb->mtable[sd] && !events)
+		return 0;
+	if (!sb->mtable[sd])
+		sb->mtable[sd] = allocasyncmsg(ctx, sb, sd + 1, s);
+	if (!sb->mtable[sd])
 		return -1;
-	len = get_long (namelen);
-
-	BSDTRACE((_T("getsockname(%d,0x%x,%d) -> "),sd,name,len));
-
-	s = getsock(ctx, sb,sd);
-
-	if (s != INVALID_SOCKET) {
-		if (!trap_valid_address(ctx, name, len))
-			return -1;
-		rp_name = (struct sockaddr *)get_real_address (name);
-
-		if (getsockname(s,rp_name,&len)) {
-			SETERRNO;
-			BSDTRACE((_T("failed (%d)\n"),sb->sb_errno));
-		} else {
-			BSDTRACE((_T("%d\n"),len));
-			prepamigaaddr(rp_name,len);
-			put_long (namelen,len);
-			return 0;
-		}
+	if (WSAAsyncSelect(s, hWndSelector ? hAmigaSockWnd : bsd->hSockWnd,
+		sb->mtable[sd], nativeevents) == SOCKET_ERROR) {
+		SETERRNO;
+		return -1;
 	}
-
-	return -1;
+	return 0;
 }
 
-uae_u32 host_getpeername(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen)
+int host_socket_option(TrapContext *ctx, SB, SOCKET_TYPE s,
+	uae_u32 level, uae_u32 name, bsdsock_option *option, bool get)
 {
-	SOCKET s;
-	int len;
-	struct sockaddr *rp_name;
-
-	sd++;
-	if (!addr_valid (_T("host_getpeername1"), namelen, 4))
-		return -1;
-	len = get_long (namelen);
-
-	BSDTRACE((_T("getpeername(%d,0x%x,%d) -> "),sd,name,len));
-
-	s = getsock(ctx, sb,sd);
-
-	if (s != INVALID_SOCKET) {
-		if (!trap_valid_address(ctx, name, len))
+	/* Raw ICMP headers are supplied by the existing Windows raw adapter. */
+	if (!get && level == IPPROTO_IP && name == IP_HDRINCL)
+		return 0;
+	uae_u32 value = option->value[0];
+	struct linger linger = { (u_short)option->value[0], (u_short)option->value[1] };
+	void *data = &value;
+	int length = sizeof(value);
+	if (option->kind == BSDOPT_BYTES) {
+		data = option->bytes;
+		length = option->length;
+	} else if (option->kind == BSDOPT_LINGER) {
+		if (!get && (option->value[0] > 65535 || option->value[1] > 65535)) {
+			bsdsocklib_seterrno(ctx, sb, 22);
 			return -1;
-		rp_name = (struct sockaddr *)get_real_address (name);
-
-		if (getpeername(s,rp_name,&len)) {
-			SETERRNO;
-			BSDTRACE((_T("failed (%d)\n"),sb->sb_errno));
-		} else {
-			BSDTRACE((_T("%d\n"),len));
-			prepamigaaddr(rp_name,len);
-			put_long (namelen,len);
-			return 0;
+		}
+		data = &linger;
+		length = sizeof(linger);
+	} else if (option->kind == BSDOPT_TIMEVAL) {
+		uae_u64 milliseconds = (uae_u64)option->value[0] * 1000 +
+			(option->value[1] + 999) / 1000;
+		if (!get && milliseconds > 0xffffffffU) {
+			bsdsocklib_seterrno(ctx, sb, 22);
+			return -1;
+		}
+		value = (uae_u32)milliseconds;
+	}
+	int result = get ? getsockopt(s, level, name, (char*)data, &length) :
+		setsockopt(s, level, name, (const char*)data, length);
+	if (result == SOCKET_ERROR) {
+		SETERRNO;
+		return -1;
+	}
+	if (get) {
+		switch (option->kind) {
+		case BSDOPT_BYTES: option->length = length; break;
+		case BSDOPT_LINGER:
+			option->value[0] = linger.l_onoff;
+			option->value[1] = linger.l_linger;
+			break;
+		case BSDOPT_TIMEVAL:
+			option->value[0] = value / 1000;
+			option->value[1] = (value % 1000) * 1000;
+			break;
+		default:
+			option->value[0] = level == SOL_SOCKET && name == SO_ERROR && value ?
+				value - WSABASEERR : value;
+			break;
 		}
 	}
-
-	return -1;
+	return 0;
 }
 
 #define MAX_NET_INTERFACES 30

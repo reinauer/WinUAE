@@ -1,0 +1,36 @@
+#ifndef UAE_BSDSOCKET_HOST_H
+#define UAE_BSDSOCKET_HOST_H
+
+#include "bsdsocket.h"
+
+/* Values here are native integers, except for opaque network-order bytes. */
+enum bsdsock_option_kind {
+	BSDOPT_INTEGER, BSDOPT_BYTE, BSDOPT_BYTES, BSDOPT_LINGER, BSDOPT_TIMEVAL
+};
+
+struct bsdsock_option {
+	bsdsock_option_kind kind;
+	uae_u32 value[2];
+	uae_u8 bytes[MAXADDRLEN];
+	unsigned int length;
+};
+
+int host_socket_option(TrapContext *ctx, SB, SOCKET_TYPE socket,
+	uae_u32 level, uae_u32 name, bsdsock_option *option, bool get);
+int host_socket_events(TrapContext *ctx, SB, int sd, SOCKET_TYPE socket,
+	int events);
+
+struct bsdsock_address {
+	uae_u32 address;
+	uae_u16 port;
+	uae_u8 family;
+};
+enum bsdsock_address_operation { BSDADDR_BIND, BSDADDR_LOCAL, BSDADDR_PEER };
+bool bsdsock_read_address(TrapContext *ctx, SB, uaecptr address,
+	uae_u32 length, bsdsock_address *value);
+bool bsdsock_write_address(TrapContext *ctx, SB, uaecptr address,
+	uae_u32 capacity, const bsdsock_address *value);
+int host_socket_address(TrapContext *ctx, SB, SOCKET_TYPE socket,
+	bsdsock_address *value, bsdsock_address_operation operation);
+
+#endif
