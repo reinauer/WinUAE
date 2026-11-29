@@ -45,7 +45,10 @@ int main(void)
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(0x7f000001UL);
-    CHECK(bind(sockets[127], (struct sockaddr *)&address, sizeof(address)) == 0);
+    for (i = 0; i < 130; i++)
+        if (bind(sockets[i], (struct sockaddr *)&address, sizeof(address)) != 0) break;
+    CHECK(i == 130);
+    if (i != 130) goto out;
     length = sizeof(address);
     CHECK(getsockname(sockets[127], (struct sockaddr *)&address, &length) == 0);
     CHECK(length == 16);
@@ -55,6 +58,16 @@ int main(void)
     CHECK(WaitSelect(sockets[127] + 1, (fd_set *)reads, NULL, NULL, &timeout, NULL) == 1);
     CHECK(reads[sockets[127] / 32] == (1UL << (sockets[127] % 32)));
     CHECK(recv(sockets[127], (UBYTE *)&byte, 1, 0) == 1 && byte == 'x');
+    /* Exercise more than Winsock's default 64 native handles at once. */
+    CHECK(sendto(sockets[0], (UBYTE *)"y", 1, 0, (struct sockaddr *)&address, length) == 1);
+    memset(reads, 0, sizeof(reads));
+    for (i = 0; i < 130; i++) reads[sockets[i] / 32] |= 1UL << (sockets[i] % 32);
+    timeout.tv_secs = 0; timeout.tv_micro = 200000;
+    CHECK(WaitSelect(130, (fd_set *)reads, NULL, NULL, &timeout, NULL) == 1);
+    for (i = 0; i < 130; i++)
+        if (!!(reads[sockets[i] / 32] & (1UL << (sockets[i] % 32))) != (i == 127)) break;
+    CHECK(i == 130);
+    CHECK(recv(sockets[127], (UBYTE *)&byte, 1, 0) == 1 && byte == 'y');
     CHECK(Dup2Socket(sockets[127], sockets[127]) == sockets[127]);
     duplicate = Dup2Socket(sockets[127], sockets[1]);
     CHECK(duplicate == sockets[1]);

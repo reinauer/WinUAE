@@ -21,6 +21,7 @@
 
 #include <process.h>
 #include <vector>
+#include <cstddef>
 #include <iphlpapi.h>
 
 #include "options.h"
@@ -1654,35 +1655,60 @@ void host_wait_cancel(bsdsock_wait *wait)
 	send(wait->writer, &byte, 1, 0);
 }
 
+/* Winsock permits caller-sized fd_set arrays. Keep the count and handles
+ * in aligned storage so the Windows header's default limit is irrelevant. */
+class native_socket_set {
+	std::vector<SOCKET> storage;
+public:
+	explicit native_socket_set(unsigned int capacity)
+		: storage((sizeof(fd_set) + sizeof(SOCKET) - 1) / sizeof(SOCKET) + capacity) {}
+	fd_set *get() { return reinterpret_cast<fd_set*>(storage.data()); }
+	fd_set *optional() { return get()->fd_count ? get() : NULL; }
+	SOCKET *handles() {
+		return reinterpret_cast<SOCKET*>(reinterpret_cast<char*>(storage.data()) + offsetof(fd_set, fd_array));
+	}
+	void add(SOCKET socket) {
+		if (!contains(socket))
+			handles()[get()->fd_count++] = socket;
+	}
+	bool contains(SOCKET socket) {
+		for (unsigned int i = 0; i < get()->fd_count; i++)
+			if (handles()[i] == socket) return true;
+		return false;
+	}
+};
+
 int host_wait_poll(bsdsock_wait *wait, bsdsock_pollfd *fds,
 	unsigned int count, int milliseconds, int *error)
 {
-	std::vector<WSAPOLLFD> native(count + 1);
-	native[0].fd = wait->reader;
-	native[0].events = POLLIN;
+	native_socket_set reads(count + 1), writes(count), exceptions(count);
+	reads.add(wait->reader);
 	for (unsigned int i = 0; i < count; i++) {
 		fds[i].ready = 0;
-		native[i + 1].fd = fds[i].socket;
-		if (fds[i].events & BSDPOLL_READ) native[i + 1].events |= POLLIN;
-		if (fds[i].events & BSDPOLL_WRITE) native[i + 1].events |= POLLOUT;
-		if (fds[i].events & BSDPOLL_EXCEPT) native[i + 1].events |= POLLRDBAND;
+		if (fds[i].events & BSDPOLL_READ) reads.add(fds[i].socket);
+		if (fds[i].events & BSDPOLL_WRITE) writes.add(fds[i].socket);
+		/* Failed nonblocking connects are exceptional on Winsock. */
+		if (fds[i].events & (BSDPOLL_EXCEPT | BSDPOLL_WRITE)) exceptions.add(fds[i].socket);
 	}
-	int result = WSAPoll(native.data(), (unsigned int)native.size(), milliseconds);
-	if (result < 0) {
+	timeval timeout = { milliseconds / 1000, (milliseconds % 1000) * 1000 };
+	int result = select(0, reads.get(), writes.optional(), exceptions.optional(),
+		milliseconds < 0 ? NULL : &timeout);
+	if (result == SOCKET_ERROR) {
 		*error = WSAGetLastError() - WSABASEERR;
 		return *error == 4 ? -3 : -1;
 	}
-	if (native[0].revents)
+	if (reads.contains(wait->reader))
 		return -2;
 	for (unsigned int i = 0; i < count; i++) {
-		int events = native[i + 1].revents;
-		if (events & POLLNVAL) {
-			*error = 9;
-			return -1;
+		if (reads.contains(fds[i].socket)) fds[i].ready |= BSDPOLL_READ;
+		if (writes.contains(fds[i].socket)) fds[i].ready |= BSDPOLL_WRITE;
+		if (exceptions.contains(fds[i].socket)) {
+			int pending = bsdsock_poll_socket_error(fds[i].socket);
+			if (pending && (fds[i].events & BSDPOLL_WRITE))
+				fds[i].ready |= BSDPOLL_WRITE;
+			else if (!pending && (fds[i].events & BSDPOLL_EXCEPT))
+				fds[i].ready |= BSDPOLL_EXCEPT;
 		}
-		if (events & (POLLIN | POLLHUP | POLLERR)) fds[i].ready |= BSDPOLL_READ;
-		if (events & (POLLOUT | POLLHUP | POLLERR)) fds[i].ready |= BSDPOLL_WRITE;
-		if (events & (POLLPRI | POLLRDBAND)) fds[i].ready |= BSDPOLL_EXCEPT;
 	}
 	return result;
 }
