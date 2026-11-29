@@ -85,7 +85,7 @@ void host_WaitSelect(TrapContext *ctx, SB, uae_u32 nfds,
 		bsdsocklib_seterrno(ctx, sb, 22);
 		return;
 	}
-	nfds = std::min(nfds, (uae_u32)sb->dtablesize);
+	nfds = (std::min)(nfds, (uae_u32)sb->dtablesize);
 	uae_u32 addresses[] = { readfds, writefds, exceptfds };
 	unsigned int words = (nfds + 31) / 32;
 	std::vector<uae_u32> input[3], output[3];

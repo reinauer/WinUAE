@@ -100,7 +100,7 @@ uae_u32 host_getsockopt(TrapContext *ctx, SB, uae_u32 sd, uae_u32 level,
 	bsdsock_option option = socket_option(level, name);
 	if (option.kind == BSDOPT_BYTES && !option.length)
 		option.length = MAXADDRLEN;
-	unsigned int count = std::min(capacity, option.length);
+	unsigned int count = (std::min)(capacity, option.length);
 	if (count && (!address || !trap_valid_address(ctx, address, count)))
 		return socket_error(ctx, sb, 14);
 	if (level == 0xffff && name == 0x2001) {
@@ -119,7 +119,7 @@ uae_u32 host_getsockopt(TrapContext *ctx, SB, uae_u32 sd, uae_u32 level,
 		for (unsigned int i = 0; i < option.length; i++)
 			output[i] = option.value[i / 4] >> (24 - 8 * (i % 4));
 	}
-	count = std::min(capacity, option.length);
+	count = (std::min)(capacity, option.length);
 	if (count)
 		trap_put_bytes(ctx, output, address, count);
 	trap_put_long(ctx, length_address, count);
@@ -146,7 +146,7 @@ bool bsdsock_read_address(TrapContext *ctx, SB, uaecptr address,
 bool bsdsock_write_address(TrapContext *ctx, SB, uaecptr address,
 	uae_u32 capacity, const bsdsock_address *value)
 {
-	unsigned int length = std::min(capacity, 16U);
+	unsigned int length = (std::min)(capacity, 16U);
 	if (length && (!address || !trap_valid_address(ctx, address, length))) {
 		socket_error(ctx, sb, 14);
 		return false;
