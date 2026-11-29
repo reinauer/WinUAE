@@ -37,6 +37,54 @@ static bsdsock_option socket_option(uae_u32 level, uae_u32 name)
 	return option;
 }
 
+static int set_event_mask(TrapContext *ctx, SB, int sd, SOCKET_TYPE socket, int events)
+{
+	locksigqueue();
+	int previous = sb->ftable[sd] & (REP_ALL | SET_ALL);
+	sb->ftable[sd] = (sb->ftable[sd] & ~(REP_ALL | SET_ALL)) |
+		events | (previous & (events << 8));
+	unlocksigqueue();
+	int result = host_socket_events(ctx, sb, sd, socket, events);
+	if (result < 0) {
+		bsdsock_guard guard;
+		sb->ftable[sd] = (sb->ftable[sd] & ~(REP_ALL | SET_ALL)) | previous;
+	}
+	return result;
+}
+
+uae_u32 host_IoctlSocket(TrapContext *ctx, SB, uae_u32 sd, uae_u32 request, uae_u32 arg)
+{
+	SOCKET_TYPE socket = getsock(ctx, sb, sd + 1);
+	if (socket == INVALID_SOCKET)
+		return -1;
+	if (request == 0x4004667b || request == 0x8004667c || request == 0x8004667d ||
+		request == 0x8004667e || request == 0x4004667f) {
+		if (!arg || !trap_valid_address(ctx, arg, 4))
+			return socket_error(ctx, sb, 14);
+	}
+	switch (request) {
+	case 0x4004667b: /* FIOGETOWN */
+		trap_put_long(ctx, arg, sb->ownertask);
+		return 0;
+	case 0x8004667c: /* FIOSETOWN */
+		sb->ownertask = trap_get_long(ctx, arg);
+		return 0;
+	case 0x8004667d: /* FIOASYNC */
+		return set_event_mask(ctx, sb, sd, socket, trap_get_long(ctx, arg) ? REP_ALL : 0);
+	case 0x8004667e: { /* FIONBIO */
+		bool blocking = !trap_get_long(ctx, arg);
+		if (host_socket_blocking(ctx, sb, socket, blocking) < 0)
+			return -1;
+		bsdsock_guard guard;
+		if (blocking) sb->ftable[sd] |= SF_BLOCKING;
+		else sb->ftable[sd] &= ~SF_BLOCKING;
+		return 0;
+	}
+	default:
+		return host_socket_ioctl(ctx, sb, sd, request, arg);
+	}
+}
+
 void host_setsockopt(TrapContext *ctx, SB, uae_u32 sd, uae_u32 level,
 	uae_u32 name, uae_u32 address, uae_u32 length)
 {
@@ -69,18 +117,7 @@ void host_setsockopt(TrapContext *ctx, SB, uae_u32 sd, uae_u32 level,
 		return;
 	}
 	if (level == 0xffff && name == 0x2001) {
-		int events = option.value[0] & REP_ALL;
-		locksigqueue();
-		int previous = sb->ftable[sd] & (REP_ALL | SET_ALL);
-		sb->ftable[sd] = (sb->ftable[sd] & ~(REP_ALL | SET_ALL)) |
-			events | (previous & (events << 8));
-		unlocksigqueue();
-		sb->resultval = host_socket_events(ctx, sb, sd, socket, events);
-		if (sb->resultval < 0) {
-			locksigqueue();
-			sb->ftable[sd] = (sb->ftable[sd] & ~(REP_ALL | SET_ALL)) | previous;
-			unlocksigqueue();
-		}
+		sb->resultval = set_event_mask(ctx, sb, sd, socket, option.value[0] & REP_ALL);
 	} else {
 		sb->resultval = host_socket_option(ctx, sb, socket, level, name, &option, false);
 	}

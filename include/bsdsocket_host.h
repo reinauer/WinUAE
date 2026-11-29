@@ -40,5 +40,13 @@ bool bsdsock_write_address(TrapContext *ctx, SB, uaecptr address,
 	uae_u32 capacity, const bsdsock_address *value);
 int host_socket_address(TrapContext *ctx, SB, SOCKET_TYPE socket,
 	bsdsock_address *value, bsdsock_address_operation operation);
+int host_socket_error(SOCKET_TYPE socket);
+int bsdsock_get_socket_error(SOCKET_TYPE socket);
+int bsdsock_poll_socket_error(SOCKET_TYPE socket);
+void bsdsock_save_socket_error(SOCKET_TYPE socket, int error);
+void bsdsock_forget_socket_error(SOCKET_TYPE socket);
+
+int host_socket_blocking(TrapContext *ctx, SB, SOCKET_TYPE socket, bool blocking);
+uae_u32 host_socket_ioctl(TrapContext *ctx, SB, uae_u32 sd, uae_u32 request, uae_u32 arg);
 
 #endif

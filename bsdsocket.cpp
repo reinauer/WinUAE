@@ -16,12 +16,14 @@
 #include <mutex>
 #include <algorithm>
 #include <vector>
+#include <map>
 
 #include "options.h"
 #include "memory.h"
 #include "autoconf.h"
 #include "traps.h"
 #include "bsdsocket.h"
+#include "bsdsocket_host.h"
 #include "threaddep/thread.h"
 #include "native2amiga.h"
 #include "debug.h"
@@ -48,6 +50,46 @@ static long curruniqid = 65536;
 static struct sockd *sockdata;
 
 static std::recursive_mutex socket_lock;
+static std::map<SOCKET_TYPE, int> socket_errors;
+
+void bsdsock_save_socket_error(SOCKET_TYPE socket, int error)
+{
+	std::lock_guard<std::recursive_mutex> guard(socket_lock);
+	if (error)
+		socket_errors[socket] = error;
+}
+
+void bsdsock_forget_socket_error(SOCKET_TYPE socket)
+{
+	std::lock_guard<std::recursive_mutex> guard(socket_lock);
+	socket_errors.erase(socket);
+}
+
+int bsdsock_get_socket_error(SOCKET_TYPE socket)
+{
+	std::lock_guard<std::recursive_mutex> guard(socket_lock);
+	auto found = socket_errors.find(socket);
+	if (found != socket_errors.end()) {
+		int error = found->second;
+		socket_errors.erase(found);
+		/* A window notification may leave the native error pending too. */
+		host_socket_error(socket);
+		return error;
+	}
+	return host_socket_error(socket);
+}
+
+int bsdsock_poll_socket_error(SOCKET_TYPE socket)
+{
+	std::lock_guard<std::recursive_mutex> guard(socket_lock);
+	auto found = socket_errors.find(socket);
+	if (found != socket_errors.end())
+		return found->second;
+	int error = host_socket_error(socket);
+	if (error)
+		socket_errors[socket] = error;
+	return error;
+}
 
 void locksigqueue(void)
 {
@@ -83,7 +125,7 @@ uae_u32 addstr(TrapContext *ctx, uae_u32 * dst, const TCHAR *src)
 	char *s = ua(src);
 	len = uaestrlen(s) + 1;
 	if (trap_is_indirect()) {
-		trap_put_bytes(ctx, dst, res, len);
+		trap_put_bytes(ctx, s, res, len);
 	} else {
 		strcpyha_safe (*dst, s);
 	}
@@ -97,7 +139,7 @@ uae_u32 addstr_ansi(TrapContext *ctx, uae_u32 * dst, const uae_char *src)
 	int len;
 	len = uaestrlen (src) + 1;
 	if (trap_is_indirect()) {
-		trap_put_bytes(ctx, dst, res, len);
+		trap_put_bytes(ctx, src, res, len);
 	} else {
 		strcpyha_safe (*dst, src);
 	}
@@ -1197,7 +1239,7 @@ static uae_u32 REGPARAM2 bsdsocklib_Dup2Socket (TrapContext *ctx)
 		return -1;
 	}
 	SOCKET_TYPE s = getsock(ctx, sb, from + 1);
-	if (s == INVALID_SOCKET) {
+	if (s == INVALID_SOCKET || s == (SOCKET_TYPE)-2) {
 		bsdsocklib_seterrno(ctx, sb, 9);
 		return -1;
 	}
@@ -1237,8 +1279,8 @@ struct msghdr {
 };
 #endif
 
-#define MSG_EOR		0x08	/* data completes record */
-#define	MSG_TRUNC	0x10	/* data discarded before delivery */
+#define AMIGA_MSG_EOR		0x08	/* data completes record */
+#define	AMIGA_MSG_TRUNC	0x10	/* data discarded before delivery */
 
 static uae_u32 REGPARAM2 bsdsocklib_sendmsg (TrapContext *ctx)
 {
@@ -1251,14 +1293,33 @@ static uae_u32 REGPARAM2 bsdsocklib_sendmsg (TrapContext *ctx)
 	if (s == INVALID_SOCKET)
 		return -1;
 
+	if (!msg || !trap_valid_address(ctx, msg, 28)) {
+		bsdsocklib_seterrno(ctx, sb, 14);
+		return -1;
+	}
 	int iovlen = trap_get_long(ctx, msg + 12);
 	int total = 0;
 	uaecptr iovec = trap_get_long(ctx, msg + 8);
+	if (iovlen < 0 || iovlen > 1024) {
+		bsdsocklib_seterrno(ctx, sb, 22);
+		return -1;
+	}
+	if (iovlen && (!iovec || !trap_valid_address(ctx, iovec, iovlen * 8))) {
+		bsdsocklib_seterrno(ctx, sb, 14);
+		return -1;
+	}
 	for (int i = 0; i < iovlen; i++) {
 		uaecptr iovecp = iovec + i * 8;
 		int cnt = trap_get_long(ctx, iovecp + 4);
-		if (total + cnt < total)
+		if (cnt < 0 || cnt > 0x7fffffff - total) {
+			bsdsocklib_seterrno(ctx, sb, 22);
 			return -1;
+		}
+		uaecptr address = trap_get_long(ctx, iovecp);
+		if (cnt && (!address || !trap_valid_address(ctx, address, cnt))) {
+			bsdsocklib_seterrno(ctx, sb, 14);
+			return -1;
+		}
 		total += cnt;
 	}
 	if (total < 0) {
@@ -1272,7 +1333,7 @@ static uae_u32 REGPARAM2 bsdsocklib_sendmsg (TrapContext *ctx)
 		}
 		// control is not supported
 	}
-	uae_u8 *data = xmalloc(uae_u8, total);
+	uae_u8 *data = xmalloc(uae_u8, total ? total : 1);
 	if (!data) {
 		bsdsocklib_seterrno(ctx, sb, 55); // ENOBUFS
 		return -1;
@@ -1285,7 +1346,7 @@ static uae_u32 REGPARAM2 bsdsocklib_sendmsg (TrapContext *ctx)
 		p += cnt;
 	}
 	uaecptr to = trap_get_long(ctx, msg + 0);
-	host_sendto(ctx, sb, sd, 0, data, total, flags, to, msg + 4);
+	host_sendto(ctx, sb, sd, 0, data, total, flags, to, trap_get_long(ctx, msg + 4));
 	xfree(data);
 	return sb->resultval;
 }
@@ -1301,22 +1362,41 @@ static uae_u32 REGPARAM2 bsdsocklib_recvmsg (TrapContext *ctx)
 	if (s == INVALID_SOCKET)
 		return -1;
 
-	uae_u32 msg_flags = trap_get_long(ctx, msg + 24);
+	uae_u32 msg_flags = 0;
+	if (!msg || !trap_valid_address(ctx, msg, 28)) {
+		bsdsocklib_seterrno(ctx, sb, 14);
+		return -1;
+	}
 	int iovlen = trap_get_long(ctx, msg + 12);
 	int total = 0;
 	uaecptr iovec = trap_get_long(ctx, msg + 8);
+	if (iovlen < 0 || iovlen > 1024) {
+		bsdsocklib_seterrno(ctx, sb, 22);
+		return -1;
+	}
+	if (iovlen && (!iovec || !trap_valid_address(ctx, iovec, iovlen * 8))) {
+		bsdsocklib_seterrno(ctx, sb, 14);
+		return -1;
+	}
 	for (int i = 0; i < iovlen; i++) {
 		uaecptr iovecp = iovec + i * 8;
 		int cnt = trap_get_long(ctx, iovecp + 4);
-		if (total + cnt < total)
+		if (cnt < 0 || cnt > 0x7fffffff - total) {
+			bsdsocklib_seterrno(ctx, sb, 22);
 			return -1;
+		}
+		uaecptr address = trap_get_long(ctx, iovecp);
+		if (cnt && (!address || !trap_valid_address(ctx, address, cnt))) {
+			bsdsocklib_seterrno(ctx, sb, 14);
+			return -1;
+		}
 		total += cnt;
 	}
 	if (total < 0) {
 		bsdsocklib_seterrno(ctx, sb, 22); // EINVAL
 		return -1;
 	}
-	uae_u8 *data = xmalloc(uae_u8, total);
+	uae_u8 *data = xmalloc(uae_u8, total ? total : 1);
 	if (!data) {
 		bsdsocklib_seterrno(ctx, sb, 55); // ENOBUFS
 		return -1;
@@ -1338,9 +1418,9 @@ static uae_u32 REGPARAM2 bsdsocklib_recvmsg (TrapContext *ctx)
 			total2 += cnt;
 		}
 		if (total2 == sb->resultval)
-			msg_flags |= MSG_EOR;
+			msg_flags |= AMIGA_MSG_EOR;
 		if (total > 0 && (sb->ftable[sd] & SF_DGRAM))
-			msg_flags |= MSG_TRUNC;
+			msg_flags |= AMIGA_MSG_TRUNC;
 		trap_put_long(ctx, msg + 24, msg_flags);
 	}
 	xfree(data);

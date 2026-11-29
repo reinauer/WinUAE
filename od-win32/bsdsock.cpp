@@ -325,6 +325,7 @@ int host_sbinit(TrapContext *ctx, SB)
 
 void host_closesocketquick(SOCKET s)
 {
+	bsdsock_forget_socket_error(s);
 	BOOL b = 1;
 
 	if(s) {
@@ -404,7 +405,10 @@ static void sockmsg(unsigned int msg, WPARAM wParam, LPARAM lParam)
 			else if (wsbevents & FD_CLOSE) fmask = REP_CLOSE;
 
 			// error?
-			if (WSAGETSELECTERROR(lParam)) fmask |= REP_ERROR;
+			if (WSAGETSELECTERROR(lParam)) {
+				fmask |= REP_ERROR;
+				bsdsock_save_socket_error((SOCKET)wParam, WSAGETSELECTERROR(lParam) - WSABASEERR);
+			}
 
 			bsdsock_post_event(sb, sdi, fmask);
 			return;
@@ -678,6 +682,9 @@ void host_accept(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen
 			!bsdsock_wait_io(ctx, sb, s, BSDPOLL_READ, deadline))
 			return;
 	}
+	WSAAsyncSelect(accepted, hWndSelector ? hAmigaSockWnd : bsd->hSockWnd, 0, 0);
+	unsigned long nonblocking = 1;
+	ioctlsocket(accepted, FIONBIO, &nonblocking);
 	int descriptor = getsd(ctx, sb, accepted);
 	if (descriptor < 0) {
 		closesocket(accepted);
@@ -893,12 +900,8 @@ void host_connect(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namele
 	}
 	if (!bsdsock_wait_io(ctx, sb, s, BSDPOLL_WRITE, deadline))
 		return;
-	int error = 0, length = sizeof(error);
-	if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&error, &length) == SOCKET_ERROR) {
-		SETERRNO;
-		return;
-	}
-	bsdsocklib_seterrno(ctx, sb, error ? error - WSABASEERR : 0);
+	int error = bsdsock_get_socket_error(s);
+	bsdsocklib_seterrno(ctx, sb, error);
 	sb->resultval = error ? -1 : 0;
 }
 
@@ -1088,7 +1091,9 @@ void host_recvfrom(TrapContext *ctx, SB, uae_u32 sd, uae_u32 msg, uae_u8 *hmsg, 
 	SOCKET s;
 	uae_char *realpt;
 	struct sockaddr *rp_addr = NULL;
-	int hlen;
+	int hlen = sizeof(sockaddr_in);
+	uae_u32 capacity = 0;
+	sockaddr_in native_address = {};
 	int waitall, waitallgot;
 	static int wscounter;
 	int wscnt;
@@ -1115,10 +1120,10 @@ void host_recvfrom(TrapContext *ctx, SB, uae_u32 sd, uae_u32 msg, uae_u8 *hmsg, 
 		if (addr) {
 			if (!addr_valid (_T("host_recvfrom1"), addrlen, 4))
 				return;
-			hlen = get_long (addrlen);
-			if (!addr_valid (_T("host_recvfrom2"), addr, hlen))
+			capacity = trap_get_long(ctx, addrlen);
+			if (!addr_valid (_T("host_recvfrom2"), addr, capacity < 16 ? capacity : 16))
 				return;
-			rp_addr = (struct sockaddr *)get_real_address (addr);
+			rp_addr = (struct sockaddr *)&native_address;
 		}
 
 		bsdsock_deadline deadline(socket_timeout(s, true));
@@ -1180,9 +1185,11 @@ void host_recvfrom(TrapContext *ctx, SB, uae_u32 sd, uae_u32 msg, uae_u8 *hmsg, 
 
 		ENDBLOCKING;
 
-		if (addr) {
-			prepamigaaddr(rp_addr,hlen);
-			put_long (addrlen,hlen);
+		if (addr && sb->resultval >= 0) {
+			bsdsock_address value = { ntohl(native_address.sin_addr.s_addr),
+				ntohs(native_address.sin_port), 2 };
+			bsdsock_write_address(ctx, sb, addr, capacity, &value);
+			trap_put_long(ctx, addrlen, 16);
 		}
 	} else
 		sb->resultval = -1;
@@ -1238,9 +1245,22 @@ int host_socket_events(TrapContext *ctx, SB, int sd, SOCKET_TYPE s, int events)
 	return 0;
 }
 
+int host_socket_error(SOCKET_TYPE s)
+{
+	int error = 0;
+	int length = sizeof(error);
+	if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&error, &length) < 0)
+		return WSAGetLastError() - WSABASEERR;
+	return error ? error - WSABASEERR : 0;
+}
+
 int host_socket_option(TrapContext *ctx, SB, SOCKET_TYPE s,
 	uae_u32 level, uae_u32 name, bsdsock_option *option, bool get)
 {
+	if (get && level == 0xffff && name == 0x1007) {
+		option->value[0] = bsdsock_get_socket_error(s);
+		return 0;
+	}
 	/* Raw ICMP headers are supplied by the existing Windows raw adapter. */
 	if (!get && level == IPPROTO_IP && name == IP_HDRINCL)
 		return 0;
@@ -1380,7 +1400,13 @@ static int get_net_if(TrapContext *ctx, uaecptr addr, bool extra)
 	return -1;
 }
 
-uae_u32 host_IoctlSocket(TrapContext *ctx, SB, uae_u32 sd, uae_u32 request, uae_u32 arg)
+int host_socket_blocking(TrapContext *ctx, SB, SOCKET_TYPE s, bool blocking)
+{
+	/* Native sockets stay nonblocking; the common wait implements blocking. */
+	return 0;
+}
+
+uae_u32 host_socket_ioctl(TrapContext *ctx, SB, uae_u32 sd, uae_u32 request, uae_u32 arg)
 {
 	SOCKET s;
 	uae_u32 data;
@@ -1393,49 +1419,12 @@ uae_u32 host_IoctlSocket(TrapContext *ctx, SB, uae_u32 sd, uae_u32 request, uae_
 	if (s != INVALID_SOCKET) {
 		switch (request)
 		{
-		case FIOSETOWN:
-			sb->ownertask = trap_get_long(ctx, arg);
-			success = 0;
-			break;
-		case FIOGETOWN:
-			trap_put_long(ctx, arg,sb->ownertask);
-			success = 0;
-			break;
-		case FIONBIO:
-			BSDTRACE((_T("[FIONBIO] -> ")));
-			if (trap_get_long(ctx, arg)) {
-				BSDTRACE((_T("nonblocking\n")));
-				sb->ftable[sd-1] &= ~SF_BLOCKING;
-			} else {
-				BSDTRACE((_T("blocking\n")));
-				sb->ftable[sd-1] |= SF_BLOCKING;
-			}
-			success = 0;
-			break;
 		case FIONREAD:
 			ioctlsocket(s,request,(u_long *)&data);
 			BSDTRACE((_T("[FIONREAD] -> %d\n"),data));
 			trap_put_long(ctx, arg, data);
 			success = 0;
 			break;
-		case FIOASYNC:
-			if (trap_get_long(ctx, arg)) {
-				sb->ftable[sd-1] |= REP_ALL;
-
-				BSDTRACE((_T("[FIOASYNC] -> enabled\n")));
-				if (sb->host->messages[sd-1] || (sb->host->messages[sd-1] = allocasyncmsg(ctx, sb, sd, s))) {
-					WSAAsyncSelect(s,hWndSelector ? hAmigaSockWnd : bsd-> hSockWnd, sb->host->messages[sd-1],
-						FD_ACCEPT | FD_CONNECT | FD_OOB | FD_READ | FD_WRITE | FD_CLOSE);
-					success = 0;
-					break;
-				}
-			}
-			else
-				write_log (_T("BSDSOCK: WARNING - FIOASYNC disabling unsupported.\n"));
-
-			success = -1;
-			break;
-
 		case SIOCGIFFLAGS:
 			{
 				int idx = get_net_if(ctx, arg, false);
@@ -1589,6 +1578,7 @@ int host_CloseSocket(TrapContext *ctx, SB, int sd)
 
 			shutdown(s,1);
 			if (!closesocket(s)) {
+				bsdsock_forget_socket_error(s);
 				releasesock(ctx, sb, sd);
 				BSDTRACE((_T("OK\n")));
 				return 0;
