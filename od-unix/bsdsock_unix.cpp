@@ -1739,24 +1739,37 @@ int host_wait_poll(bsdsock_wait *wait, bsdsock_pollfd *fds,
 		if (fds[i].events & BSDPOLL_WRITE) native[i + 1].events |= POLLOUT;
 		if (fds[i].events & BSDPOLL_EXCEPT) native[i + 1].events |= POLLPRI | POLLRDBAND;
 	}
-	int result = poll(native.data(), (unsigned int)native.size(), milliseconds);
-	if (result < 0) {
-		*error = mapErrno(errno);
-		return *error == 4 ? -3 : -1;
-	}
-	if (native[0].revents)
-		return -2;
-	for (unsigned int i = 0; i < count; i++) {
-		int events = native[i + 1].revents;
-		if (events & POLLNVAL) {
-			*error = 9;
-			return -1;
+	bsdsock_deadline deadline(milliseconds < 0 ? -1 : (uae_s64)milliseconds * 1000);
+	for (;;) {
+		int result = poll(native.data(), (unsigned int)native.size(), deadline.remaining_ms());
+		if (result < 0) {
+			*error = mapErrno(errno);
+			return *error == 4 ? -3 : -1;
 		}
-		if (events & (POLLIN | POLLHUP | POLLERR)) fds[i].ready |= BSDPOLL_READ;
-		if (events & (POLLOUT | POLLHUP | POLLERR)) fds[i].ready |= BSDPOLL_WRITE;
-		if (events & (POLLPRI | POLLRDBAND)) fds[i].ready |= BSDPOLL_EXCEPT;
+		if (native[0].revents)
+			return -2;
+		int ready = 0;
+		for (unsigned int i = 0; i < count; i++) {
+			int events = native[i + 1].revents;
+			if (events & POLLNVAL) {
+				*error = 9;
+				return -1;
+			}
+			fds[i].ready = 0;
+			if (events & (POLLIN | POLLHUP | POLLERR)) fds[i].ready |= BSDPOLL_READ;
+			if (events & (POLLOUT | POLLHUP | POLLERR)) fds[i].ready |= BSDPOLL_WRITE;
+			if (events & (POLLPRI | POLLRDBAND)) fds[i].ready |= BSDPOLL_EXCEPT;
+			fds[i].ready &= fds[i].events;
+			if (fds[i].ready)
+				ready++;
+			else if (events & (POLLHUP | POLLERR))
+				/* A hangup is not urgent data. Keep waiting on the other
+				 * sockets and cancellation pipe without spinning on it. */
+				native[i + 1].fd = -1;
+		}
+		if (ready || result == 0)
+			return ready;
 	}
-	return result;
 #endif
 }
 

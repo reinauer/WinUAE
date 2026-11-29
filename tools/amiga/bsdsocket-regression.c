@@ -1,5 +1,6 @@
 /* Build with m68k-amigaos-gcc -noixemul -O2 -o bsdsocket-regression ... */
 #include <proto/exec.h>
+#include <proto/dos.h>
 #include <proto/bsdsocket.h>
 #include <sys/socket.h>
 #include <sys/filio.h>
@@ -17,6 +18,14 @@ static int failures;
     if (!ok) failures++; \
 } while (0)
 
+static ULONG timer_ticks(void)
+{
+    struct DateStamp stamp;
+    DateStamp(&stamp);
+    return ((ULONG)stamp.ds_Days * 24 * 60 + stamp.ds_Minute) *
+        60 * TICKS_PER_SECOND + stamp.ds_Tick;
+}
+
 int main(void)
 {
     int sockets[130], i, duplicate, result;
@@ -26,6 +35,7 @@ int main(void)
     struct timeval timeout = { 0, 200000 };
     struct linger linger = { 1, 7 };
     ULONG reads[5];
+    ULONG started, elapsed;
     char byte;
     setbuf(stdout, NULL);
     SocketBase = OpenLibrary("bsdsocket.library", 4);
@@ -104,6 +114,13 @@ int main(void)
     length = sizeof(linger);
     CHECK(getsockopt(value, SOL_SOCKET, SO_LINGER, &linger, &length) == 0);
     CHECK(length == 8 && linger.l_onoff == 1 && linger.l_linger == 7);
+    memset(reads, 0, sizeof(reads));
+    reads[value / 32] |= 1UL << (value % 32);
+    timeout.tv_secs = 0; timeout.tv_micro = 200000;
+    started = timer_ticks();
+    CHECK(WaitSelect(value + 1, NULL, NULL, (fd_set *)reads, &timeout, NULL) == 0);
+    elapsed = timer_ticks() - started;
+    CHECK(elapsed >= TICKS_PER_SECOND / 10 && elapsed < 3 * TICKS_PER_SECOND);
     CloseSocket(value);
     {
         LONG signal = AllocSignal(-1), eventfd;
@@ -197,11 +214,17 @@ int main(void)
         CHECK(message.msg_namelen == 16 && buffer[1] == 0xa5);
     }
     printf("Entering empty receive with a 200ms timeout\n");
+    started = timer_ticks();
     result = recv(duplicate, (UBYTE *)&byte, 1, 0);
+    elapsed = timer_ticks() - started;
     CHECK(result == -1 && socket_errno == 35);
+    CHECK(elapsed >= TICKS_PER_SECOND / 10 && elapsed < 3 * TICKS_PER_SECOND);
     timeout.tv_secs = 0;
     timeout.tv_micro = 200000;
+    started = timer_ticks();
     CHECK(WaitSelect(0, NULL, NULL, NULL, &timeout, NULL) == 0);
+    elapsed = timer_ticks() - started;
+    CHECK(elapsed >= TICKS_PER_SECOND / 10 && elapsed < 3 * TICKS_PER_SECOND);
     printf("Timeout-only WaitSelect completed\n");
 out:
     for (i = 0; i < 130; i++) if (sockets[i] >= 0) CloseSocket(sockets[i]);
