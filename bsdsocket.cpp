@@ -457,11 +457,10 @@ static struct socketbase *alloc_socketbase (TrapContext *ctx)
 		sb->dtablesize = DEFAULT_DTABLE_SIZE;
 		sb->dtable = xmalloc(SOCKET, sb->dtablesize);
 		sb->ftable = xcalloc(int, sb->dtablesize);
-		sb->mtable = xcalloc(unsigned int, sb->dtablesize);
-		if (!sb->dtable || !sb->ftable || !sb->mtable) {
+		if (!sb->dtable || !sb->ftable) {
 			xfree(sb->dtable);
 			xfree(sb->ftable);
-			xfree(sb->mtable);
+
 			trap_call_add_dreg(ctx, 0, sb->signal);
 			trap_call_lib(ctx, sb->sysbase, -0x150);
 			xfree(sb);
@@ -479,7 +478,7 @@ static struct socketbase *alloc_socketbase (TrapContext *ctx)
 		if (!host_sbinit(ctx, sb)) {
 			xfree(sb->dtable);
 			xfree(sb->ftable);
-			xfree(sb->mtable);
+
 			trap_call_add_dreg(ctx, 0, sb->signal);
 			trap_call_lib(ctx, sb->sysbase, -0x150);
 			xfree(sb);
@@ -543,7 +542,7 @@ static void free_socketbase (TrapContext *ctx)
 		}
 		free (sb->dtable);
 		free (sb->ftable);
-		free (sb->mtable);
+
 
 		locksigqueue ();
 
@@ -712,10 +711,7 @@ static uae_u32 REGPARAM2 bsdsocklib_recv (TrapContext *ctx)
 static uae_u32 REGPARAM2 bsdsocklib_shutdown (TrapContext *ctx)
 {
 	struct socketbase *sb = get_socketbase (ctx);
-#ifndef _WIN32
-	sb->context = ctx;
-#endif
-	return host_shutdown (sb, trap_get_dreg(ctx, 0), trap_get_dreg(ctx, 1));
+	return host_shutdown (ctx, sb, trap_get_dreg(ctx, 0), trap_get_dreg(ctx, 1));
 }
 
 /* setsockopt(s, level, optname, optval, optlen)(d0/d1/d2/a0/d3) */
@@ -791,7 +787,6 @@ static uae_u32 bsdsocklib_SetDTableSize (TrapContext *ctx, SB, int newSize)
 {
 	SOCKET_TYPE *newdtable;
 	int *newftable;
-	unsigned int *newmtable;
 	int i;
 
 	if (newSize <= 0 || newSize > 65536) {
@@ -805,31 +800,33 @@ static uae_u32 bsdsocklib_SetDTableSize (TrapContext *ctx, SB, int newSize)
 
 	newdtable = xcalloc (SOCKET_TYPE, newSize);
 	newftable = xcalloc (int, newSize);
-	newmtable = xcalloc (unsigned int, newSize);
 
-	if (newdtable == NULL || newftable == NULL || newmtable == NULL) {
+	if (newdtable == NULL || newftable == NULL) {
 		sb->resultval = -1;
 		bsdsocklib_seterrno(ctx, sb, 12);
 		xfree(newdtable);
 		xfree(newftable);
-		xfree(newmtable);
 		return -1;
 	}
 
 	std::lock_guard<std::recursive_mutex> guard(socket_lock);
+	if (!host_sbresize(sb, newSize)) {
+		xfree(newdtable);
+		xfree(newftable);
+		bsdsocklib_seterrno(ctx, sb, 12);
+		return -1;
+	}
 	memcpy (newdtable, sb->dtable, sb->dtablesize * sizeof(*sb->dtable));
 	memcpy (newftable, sb->ftable, sb->dtablesize * sizeof(*sb->ftable));
-	memcpy (newmtable, sb->mtable, sb->dtablesize * sizeof(*sb->mtable));
 	for (i = sb->dtablesize; i < newSize; i++)
 		newdtable[i] = INVALID_SOCKET;
 
 	sb->dtablesize = newSize;
 	xfree(sb->dtable);
 	xfree(sb->ftable);
-	xfree(sb->mtable);
+
 	sb->dtable = newdtable;
 	sb->ftable = newftable;
-	sb->mtable = newmtable;
 	sb->resultval = 0;
 	return 0;
 }
@@ -2034,7 +2031,7 @@ void bsdlib_reset (void)
 
 		free (sb->dtable);
 		free (sb->ftable);
-		free (sb->mtable);
+
 
 		free (sb);
 	}

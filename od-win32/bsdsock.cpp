@@ -38,6 +38,10 @@
 #include "win32gui.h"
 #include "win32.h"
 
+struct bsdsock_host_data {
+	unsigned int *messages;
+};
+
 int rawsockets = 0;
 static int hWndSelector = 0; /* Set this to zero to get hSockWnd */
 static HWND hAmigaSockWnd;
@@ -294,16 +298,28 @@ void deinit_socket_layer(void)
 
 // Blocking sockets with asynchronous event notification are currently not safe to use.
 
-int host_sbinit(TrapContext *context, SB)
+bool host_sbresize(SB, int size)
 {
-	sb->sockAbort = socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+	unsigned int *messages = xcalloc(unsigned int, size);
+	if (!messages)
+		return false;
+	if (sb->host->messages)
+		memcpy(messages, sb->host->messages, sb->dtablesize * sizeof(*messages));
+	xfree(sb->host->messages);
+	sb->host->messages = messages;
+	return true;
+}
 
-	if (sb->sockAbort == INVALID_SOCKET)
+int host_sbinit(TrapContext *ctx, SB)
+{
+	sb->host = xcalloc(bsdsock_host_data, 1);
+	if (!sb->host)
 		return 0;
-	if ((sb->hEvent = CreateEvent(NULL,FALSE,FALSE,NULL)) == NULL)
+	if (!host_sbresize(sb, sb->dtablesize)) {
+		xfree(sb->host);
+		sb->host = NULL;
 		return 0;
-
-
+	}
 	return 1;
 }
 
@@ -326,27 +342,16 @@ void host_sbcleanup(SB)
 		close_selectget_threads ();
 		return;
 	}
+	bsdsock_guard guard;
 
 	for (i = 0; i < MAXPENDINGASYNC; i++) {
 		if (bsd->asyncsb[i] == sb)
 			bsd->asyncsb[i] = NULL;
 	}
 
-	if (sb->hEvent != NULL) {
-		CloseHandle(sb->hEvent);
-		sb->hEvent = NULL;
-	}
-
-	for (i = sb->dtablesize; i--; ) {
-		if (sb->mtable && sb->mtable[i])
-			bsd->asyncsb[(sb->mtable[i] - 0xb000) / 2] = NULL;
-	}
-
-	if (sb->sockAbort != INVALID_SOCKET) {
-		shutdown(sb->sockAbort, 1);
-		closesocket(sb->sockAbort);
-		sb->sockAbort = INVALID_SOCKET;
-	}
+	xfree(sb->host->messages);
+	xfree(sb->host);
+	sb->host = NULL;
 
 }
 
@@ -362,6 +367,7 @@ void host_sbreset(void)
 
 static void sockmsg(unsigned int msg, WPARAM wParam, LPARAM lParam)
 {
+	bsdsock_guard guard;
 	SB;
 	unsigned int index;
 	int sdi;
@@ -384,7 +390,7 @@ static void sockmsg(unsigned int msg, WPARAM wParam, LPARAM lParam)
 		sdi = bsd->asyncsd[index] - 1;
 
 		// asynchronous socket event?
-		if (sb && sb->mtable[sdi])
+		if (sb && sdi >= 0 && sdi < sb->dtablesize && sb->host->messages[sdi])
 		{
 			long wsbevents = WSAGETSELECTEVENT(lParam);
 			int fmask = 0;
@@ -446,12 +452,13 @@ static unsigned	int allocasyncmsg(TrapContext *ctx, SB,uae_u32 sd,SOCKET s)
 			bsd->asyncsb[i] = sb;
 			if (++bsd->asyncindex >= MAXPENDINGASYNC)
 				bsd->asyncindex = 0;
-			unlocksigqueue();
 			if (s == INVALID_SOCKET) {
+				unlocksigqueue();
 				return i * 2 + 0xb001;
 			} else {
 				bsd->asyncsd[i] = sd;
 				bsd->asyncsock[i] = s;
+				unlocksigqueue();
 				return i * 2 + 0xb000;
 			}
 		}
@@ -487,7 +494,7 @@ void sockabort(SB)
 
 static void setWSAAsyncSelect(SB, uae_u32 sd, SOCKET s, long lEvent )
 {
-	if (sb->mtable[sd - 1]) {
+	if (sb->host->messages[sd - 1]) {
 		long wsbevents = 0;
 		long eventflags;
 		int i;
@@ -509,11 +516,11 @@ static void setWSAAsyncSelect(SB, uae_u32 sd, SOCKET s, long lEvent )
 		if (eventflags & REP_CLOSE)
 			wsbevents |= FD_CLOSE;
 		wsbevents |= lEvent;
-		i = (sb->mtable[sd - 1] - 0xb000) / 2;
+		i = (sb->host->messages[sd - 1] - 0xb000) / 2;
 		bsd->asyncsb[i] = sb;
 		bsd->asyncsd[i] = sd;
 		bsd->asyncsock[i] = s;
-		WSAAsyncSelect(s, hWndSelector ? hAmigaSockWnd : bsd->hSockWnd, sb->mtable[sd - 1], wsbevents);
+		WSAAsyncSelect(s, hWndSelector ? hAmigaSockWnd : bsd->hSockWnd, sb->host->messages[sd - 1], wsbevents);
 
 		unlocksigqueue();
 	}
@@ -785,17 +792,7 @@ static BOOL HandleStuff(void)
 					}
 				}
 				break;
-#if 0 /* unused */
-			case abort_req:
-				*(sockreq.params.abort_s.newsock) = socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
-				if (*(sockreq.params.abort_s.newsock) != sb->sockAbort) {
-					shutdown(sb->sockAbort, 1);
-					closesocket(sb->sockAbort);
-					sb->sockAbort = INVALID_SOCKET;
-				}
-				handled = FALSE; /* Don't bother the SETERRNO section after the switch() */
-				break;
-#endif
+
 			case last_req:
 			default:
 				write_log (_T("BSDSOCK: Invalid sock-thread request!\n"));
@@ -1196,9 +1193,8 @@ void host_recvfrom(TrapContext *ctx, SB, uae_u32 sd, uae_u32 msg, uae_u8 *hmsg, 
 		BSDTRACE((_T("recv %d:%d\n"),sb->resultval,wscnt));
 }
 
-uae_u32 host_shutdown(SB, uae_u32 sd, uae_u32 how)
+uae_u32 host_shutdown(TrapContext *ctx, SB, uae_u32 sd, uae_u32 how)
 {
-	TrapContext *ctx = NULL;
 	SOCKET s;
 
 	BSDTRACE((_T("shutdown(%d,%d) -> "),sd,how));
@@ -1220,6 +1216,7 @@ uae_u32 host_shutdown(SB, uae_u32 sd, uae_u32 how)
 
 int host_socket_events(TrapContext *ctx, SB, int sd, SOCKET_TYPE s, int events)
 {
+	bsdsock_guard guard;
 	long nativeevents = 0;
 	if (events & REP_ACCEPT) nativeevents |= FD_ACCEPT;
 	if (events & REP_CONNECT) nativeevents |= FD_CONNECT;
@@ -1227,14 +1224,14 @@ int host_socket_events(TrapContext *ctx, SB, int sd, SOCKET_TYPE s, int events)
 	if (events & REP_READ) nativeevents |= FD_READ;
 	if (events & REP_WRITE) nativeevents |= FD_WRITE;
 	if (events & REP_CLOSE) nativeevents |= FD_CLOSE;
-	if (!sb->mtable[sd] && !events)
+	if (!sb->host->messages[sd] && !events)
 		return 0;
-	if (!sb->mtable[sd])
-		sb->mtable[sd] = allocasyncmsg(ctx, sb, sd + 1, s);
-	if (!sb->mtable[sd])
+	if (!sb->host->messages[sd])
+		sb->host->messages[sd] = allocasyncmsg(ctx, sb, sd + 1, s);
+	if (!sb->host->messages[sd])
 		return -1;
 	if (WSAAsyncSelect(s, hWndSelector ? hAmigaSockWnd : bsd->hSockWnd,
-		sb->mtable[sd], nativeevents) == SOCKET_ERROR) {
+		sb->host->messages[sd], nativeevents) == SOCKET_ERROR) {
 		SETERRNO;
 		return -1;
 	}
@@ -1426,8 +1423,8 @@ uae_u32 host_IoctlSocket(TrapContext *ctx, SB, uae_u32 sd, uae_u32 request, uae_
 				sb->ftable[sd-1] |= REP_ALL;
 
 				BSDTRACE((_T("[FIOASYNC] -> enabled\n")));
-				if (sb->mtable[sd-1] || (sb->mtable[sd-1] = allocasyncmsg(ctx, sb, sd, s))) {
-					WSAAsyncSelect(s,hWndSelector ? hAmigaSockWnd : bsd-> hSockWnd, sb->mtable[sd-1],
+				if (sb->host->messages[sd-1] || (sb->host->messages[sd-1] = allocasyncmsg(ctx, sb, sd, s))) {
+					WSAAsyncSelect(s,hWndSelector ? hAmigaSockWnd : bsd-> hSockWnd, sb->host->messages[sd-1],
 						FD_ACCEPT | FD_CONNECT | FD_OOB | FD_READ | FD_WRITE | FD_CLOSE);
 					success = 0;
 					break;
@@ -1578,9 +1575,9 @@ int host_CloseSocket(TrapContext *ctx, SB, int sd)
 	s = getsock(ctx, sb,sd);
 	if (s != INVALID_SOCKET) {
 
-		if (sb->mtable[sd-1]) {
-			bsd->asyncsb[(sb->mtable[sd-1]-0xb000)/2] = NULL;
-			sb->mtable[sd-1] = 0;
+		if (sb->host->messages[sd-1]) {
+			bsd->asyncsb[(sb->host->messages[sd-1]-0xb000)/2] = NULL;
+			sb->host->messages[sd-1] = 0;
 		}
 
 		if (checksd(ctx, sb ,sd) == true)

@@ -3,6 +3,14 @@
 
 #include "bsdsocket.h"
 
+class bsdsock_guard {
+public:
+	bsdsock_guard() { locksigqueue(); }
+	~bsdsock_guard() { unlocksigqueue(); }
+	bsdsock_guard(const bsdsock_guard&) = delete;
+	bsdsock_guard &operator=(const bsdsock_guard&) = delete;
+};
+
 /* Values here are native integers, except for opaque network-order bytes. */
 enum bsdsock_option_kind {
 	BSDOPT_INTEGER, BSDOPT_BYTE, BSDOPT_BYTES, BSDOPT_LINGER, BSDOPT_TIMEVAL
