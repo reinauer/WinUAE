@@ -1336,22 +1336,22 @@ void host_connect(TrapContext *ctx, SB, uae_u32 sd, uae_u32 name, uae_u32 namele
 			sb->host->a_addrlen = namelen;
 			sb->host->action    = 1;
 
-			// Notify event monitor that connect is in progress
-			// Note: sd was incremented at start of function, so we must pass sd-1
-			// to match the 0-based descriptor used in registration
-			set_socket_connecting(sb, sd - 1, !(sb->ftable[sd - 1] & SF_BLOCKING));
+			/* A fresh Linux TCP socket already polls as hung up. Do not
+			 * monitor completion until the worker has started connect(). */
+			set_socket_connecting(sb, sd - 1, false);
+			socket_reenable_events(sb, sd - 1, REP_CONNECT | REP_WRITE | REP_ERROR);
 
 			sb->host->context = ctx;
-		uae_sem_post (&sb->host->sem);
+			uae_sem_post (&sb->host->sem);
 
 			WAITSIGNAL;
 
-			if (sb->resultval == 0 && (sb->ftable[sd - 1] & REP_ALL)) {
+			if (sb->resultval < 0 && sb->sb_errno == 36) {
+				set_socket_connecting(sb, sd - 1, true);
+			} else if (sb->resultval == 0 && (sb->ftable[sd - 1] & REP_ALL)) {
 				register_socket_events(sb, sd - 1, s, sb->ftable[sd - 1] & REP_ALL);
 				bsdsock_post_event(sb, sd - 1, REP_CONNECT);
 			}
-			// Implicitly re-enable REP_CONNECT (and REP_WRITE as they are related on success)
-			socket_reenable_events(sb, sd - 1, REP_CONNECT | REP_WRITE);
 		} else {
 			write_log (_T("BSDSOCK: WARNING - Excessive namelen (%d) in connect():%d!\n"), namelen, wscnt);
 		}
