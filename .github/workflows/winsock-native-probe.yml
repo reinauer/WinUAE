@@ -1,0 +1,19 @@
+name: Native Winsock probe
+on:
+  push:
+    branches: [diagnostic/winsock-native-20261129]
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run bounded Winsock probe
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\Common7\Tools\VsDevCmd.bat" -arch=x64
+          cl /W4 /O2 tools\windows\bsdsocket-winsock-probe.c ws2_32.lib /Fe:winsock-probe.exe
+          if errorlevel 1 exit /b 1
+          winsock-probe.exe
+        timeout-minutes: 2
