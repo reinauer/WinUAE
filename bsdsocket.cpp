@@ -423,7 +423,8 @@ void waitsig (TrapContext *ctx, SB)
 void cancelsig (TrapContext *ctx, SB)
 {
 	locksigqueue ();
-	if (sb->dosignal)
+	sb->sigstosend &= ~(1U << sb->signal);
+	if (sb->dosignal && !sb->sigstosend)
 		sb->dosignal = 2;
 	unlocksigqueue ();
 

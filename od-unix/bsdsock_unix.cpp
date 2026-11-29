@@ -22,6 +22,9 @@
  * Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
  */
 
+#ifdef __APPLE__
+#define _DARWIN_UNLIMITED_SELECT
+#endif
 #include "sysconfig.h"
 #include "sysdeps.h"
 
@@ -37,11 +40,13 @@
 #include "bsdsocket.h"
 #include "bsdsocket_results.h"
 #include "bsdsocket_host.h"
+#include "bsdsocket_wait.h"
 #include "uae.h"
 
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #ifdef HAVE_SYS_FILIO_H
 # include <sys/filio.h>
@@ -85,6 +90,10 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+struct bsdsock_wait {
+	int reader, writer;
+};
+
 static std::mutex bsdsock_mutex;
 
 #define close_socket close
@@ -92,7 +101,20 @@ static std::mutex bsdsock_mutex;
 #define write_pipe(fd, buf, len) write(fd, buf, len)
 #define read_pipe(fd, buf, len) read(fd, buf, len)
 
-#define WAITSIGNAL  waitsig (ctx, sb)
+static void unix_wait_signal(TrapContext *ctx, SB)
+{
+	waitsig(ctx, sb);
+	/* A guest signal may arrive before the worker has finished writing its
+	 * result. Do not let the guest reuse its buffers until completion. */
+	uae_sem_wait(&sb->completion);
+	cancelsig(ctx, sb);
+	if (sb->eintr) {
+		sb->resultval = -1;
+		bsdsocklib_seterrno(ctx, sb, 4);
+	}
+}
+
+#define WAITSIGNAL unix_wait_signal(ctx, sb)
 
 #define SETSIGNAL addtosigqueue(sb, 0)
 
@@ -114,7 +136,6 @@ uae_u32 bsdthr_blockingstuff (uae_u32 (*tryfunc)(SB), SB);
 uae_u32 bsdthr_SendRecvAcceptConnect (uae_u32 (*tryfunc)(SB), SB);
 uae_u32 bsdthr_Send_2 (SB);
 uae_u32 bsdthr_Connect_2 (SB);
-uae_u32 bsdthr_WaitSelect (SB);
 uae_u32 bsdthr_Wait (SB);
 void clearsockabort (SB);
 
@@ -341,27 +362,6 @@ static int mapsockoptname (int level, int optname)
 		write_log("Unknown level %d\n", level);
 		return -1;
 	}
-}
-
-STATIC_INLINE int bsd_amigaside_FD_ISSET (int n, uae_u32 set)
-{
-	uae_u32 foo = get_long (set + 4 * (n / 32));
-	if (foo & (1U << (n % 32)))
-		return 1;
-	return 0;
-}
-
-STATIC_INLINE void bsd_amigaside_FD_ZERO (uae_u32 set, int nfds)
-{
-	unsigned int i;
-	for (i = 0; i < (unsigned int)nfds; i += 32, set += 4)
-		put_long (set, 0);
-}
-
-STATIC_INLINE void bsd_amigaside_FD_SET (int n, uae_u32 set)
-{
-	set = set + 4 * (n / 32);
-	put_long (set, get_long (set) | (1U << (n % 32)));
 }
 
 static void printSockAddr(struct sockaddr_in* in)
@@ -1065,94 +1065,47 @@ uae_u32 bsdthr_SendRecvAcceptConnect (uae_u32 (*tryfunc)(SB), SB)
 
 uae_u32 bsdthr_blockingstuff(uae_u32(*tryfunc)(SB), SB)
 {
-    int done = 0, foo = 0;
-    long flags;
-    int nonblock;
-    int saved_errno = 0;
-    int socktype = 0;
-    socklen_t optlen = sizeof(socktype);
-    int is_raw = 0;
-    struct timeval orig_timeout = {0}, timeout = {0};
-    socklen_t tvlen = sizeof(orig_timeout);
-    int timeout_set = 0;
-    if ((flags = fcntl(sb->s, F_GETFL)) == -1)
-        flags = 0;
-    // Check if this is a raw socket
-    if (getsockopt(sb->s, SOL_SOCKET, SO_TYPE, (char*)&socktype, &optlen) == 0 && socktype == SOCK_RAW) {
-        is_raw = 1;
-        // Save original timeout
-        if (getsockopt(sb->s, SOL_SOCKET, SO_RCVTIMEO, (char*)&orig_timeout, &tvlen) == 0) {
-            timeout_set = 1;
-        }
-        // Set a 1 second timeout for raw sockets
-        timeout.tv_sec = 1;
-        timeout.tv_usec = 0;
-        setsockopt(sb->s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
-    }
-    nonblock = (flags & O_NONBLOCK);
-    // Only set non-blocking for non-raw sockets
-    if (!is_raw) {
-        fcntl(sb->s, F_SETFL, flags | O_NONBLOCK);
-    }
-    while (!done) {
-        done = 1;
-        do {
-            foo = tryfunc(sb);
-        } while (foo < 0 && errno == EINTR); // retry on EINTR
-        /* Save errno immediately after tryfunc(); any intervening call (write_log,
-         * getsockopt, etc.) can clobber it. Use saved_errno for all checks below,
-         * and restore it so code inside the block that reads errno directly is consistent. */
-        saved_errno = errno;
-        if (foo < 0 && !nonblock) {
-            errno = saved_errno;
-            if ((saved_errno == EAGAIN) || (saved_errno == EWOULDBLOCK) || (saved_errno == EINPROGRESS)) {
-                fd_set readset, writeset, exceptset;
-                int maxfd = (sb->s > sb->sockabort[0]) ? sb->s : sb->sockabort[0];
-                int num;
-
-                FD_ZERO(&readset);
-                FD_ZERO(&writeset);
-                FD_ZERO(&exceptset);
-
-                if (sb->action == 3 || sb->action == 6)
-                    FD_SET(sb->s, &readset);
-                if (sb->action == 2 || sb->action == 1 || sb->action == 4)
-                    FD_SET(sb->s, &writeset);
-                FD_SET(sb->sockabort[0], &readset);
-
-                do {
-                    num = select(maxfd + 1, &readset, &writeset, &exceptset, NULL);
-                } while (num == -1 && errno == EINTR); // retry on EINTR
-                if (num == -1) {
-                    int _select_err = errno; /* save before write_log/fcntl/setsockopt clobber it */
-                    write_log("Blocking select(%d) returns -1,errno is %d\n", sb->sockabort[0], _select_err);
-                    if (!is_raw) fcntl(sb->s, F_SETFL, flags);
-                    if (is_raw && timeout_set) setsockopt(sb->s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&orig_timeout, sizeof(orig_timeout));
-                    errno = _select_err; /* restore after cleanup calls */
-                    return -1;
-                }
-
-                if (FD_ISSET(sb->sockabort[0], &readset) || FD_ISSET(sb->sockabort[0], &writeset)) {
-                    /* reset sock abort pipe */
-                    /* read from the pipe to reset it */
-                    clearsockabort(sb);
-                    errno = EINTR;
-                    done = 1;
-                }
-                else {
-                    done = 0;
-                }
-            }
-            else if (errno == EINTR)
-                done = 1;
-        }
-    }
-    if (!is_raw) fcntl(sb->s, F_SETFL, flags);
-    if (is_raw && timeout_set) setsockopt(sb->s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&orig_timeout, sizeof(orig_timeout));
-    /* Restore errno after fcntl/setsockopt cleanup; caller (bsdlib_threadfunc) reads
-     * errno via SETERRNO immediately after we return. */
-    errno = saved_errno;
-    return foo;
+	long flags = fcntl(sb->s, F_GETFL);
+	if (flags < 0)
+		return -1;
+	bool blocking = !(flags & O_NONBLOCK);
+	if (fcntl(sb->s, F_SETFL, flags | O_NONBLOCK) < 0)
+		return -1;
+	struct timeval timeout = {};
+	socklen_t length = sizeof(timeout);
+	bool reading = sb->action == 3 || sb->action == 6;
+	getsockopt(sb->s, SOL_SOCKET, reading ? SO_RCVTIMEO : SO_SNDTIMEO,
+		&timeout, &length);
+	uae_s64 duration = (uae_s64)timeout.tv_sec * 1000000 + timeout.tv_usec;
+	bsdsock_deadline deadline(duration ? duration : -1);
+	bsdsock_wait wait = { sb->sockabort[0], sb->sockabort[1] };
+	bsdsock_pollfd fd = { sb->s, reading ? BSDPOLL_READ : BSDPOLL_WRITE, 0, 0 };
+	int result, saved_errno;
+	for (;;) {
+		result = tryfunc(sb);
+		saved_errno = errno;
+		if (result >= 0 || !blocking)
+			break;
+		if (saved_errno == EINTR)
+			continue;
+		if (saved_errno != EAGAIN && saved_errno != EWOULDBLOCK && saved_errno != EINPROGRESS)
+			break;
+		int error = 0;
+		int ready = bsdsock_wait_until(&wait, &fd, 1, deadline, &error);
+		if (ready > 0)
+			continue;
+		result = -1;
+		if (ready == -2) {
+			clearsockabort(sb);
+			saved_errno = EINTR;
+		} else {
+			saved_errno = ready == 0 ? EWOULDBLOCK : errno;
+		}
+		break;
+	}
+	fcntl(sb->s, F_SETFL, flags);
+	errno = saved_errno;
+	return result;
 }
 
 static void bsdlib_threadfunc(void* arg)
@@ -1225,10 +1178,6 @@ static void bsdlib_threadfunc(void* arg)
 			break;
 		}
 
-		case 5:       /* WaitSelect */
-			sb->resultval = bsdthr_WaitSelect(sb);
-			break;
-
 		case 6:       /* Accept */
 			sb->resultval = bsdthr_SendRecvAcceptConnect(bsdthr_Accept_2, sb);
 			if ((int)sb->resultval < 0) {
@@ -1264,6 +1213,7 @@ static void bsdlib_threadfunc(void* arg)
 		}
 		}
 		SETSIGNAL;
+		uae_sem_post(&sb->completion);
 	}
 	return;
 }
@@ -1303,15 +1253,13 @@ int host_sbinit (TrapContext *ctx, SB)
 	}
 
 	uae_sem_init (&sb->sem, 0, 0);
-
-	/* Alloc hostent buffer */
-	sb->hostent = uae_AllocMem (ctx, 1024, 0, sb->sysbase);
-	sb->hostentsize = 1024;
+	uae_sem_init (&sb->completion, 0, 0);
 
 	/* @@@ The thread should be PTHREAD_CREATE_DETACHED */
 	if (uae_start_thread ("bsdsocket", bsdlib_threadfunc, (void *)sb, &sb->thread) == BAD_THREAD) {
 		write_log ("BSDSOCK: Failed to create thread.\n");
 		uae_sem_destroy (&sb->sem);
+		uae_sem_destroy (&sb->completion);
 		close_pipe (sb->sockabort[0]);
 		close_pipe (sb->sockabort[1]);
 		return 0;
@@ -1349,6 +1297,7 @@ void host_sbcleanup (SB)
 	uae_sem_post(&sb->sem);  /* wakes thread if blocked on semaphore instead */
 
 	uae_wait_thread(thread);
+	uae_sem_destroy(&sb->completion);
 	close_pipe(sb->sockabort[0]);
 	close_pipe(sb->sockabort[1]);
 	drop_hostent(sb);
@@ -1410,7 +1359,7 @@ int host_socket_address(TrapContext *ctx, SB, SOCKET_TYPE s,
 	socklen_t length = sizeof(address);
 	int result;
 	if (operation == BSDADDR_BIND)
-		result = bind(s, (struct sockaddr*)&address, length);
+		result = ::bind(s, (struct sockaddr*)&address, length);
 	else if (operation == BSDADDR_LOCAL)
 		result = getsockname(s, (struct sockaddr*)&address, &length);
 	else
@@ -1823,195 +1772,100 @@ int host_CloseSocket(TrapContext *ctx, SB, int sd)
 	return retval;
 }
 
-static void fd_zero(TrapContext *ctx, uae_u32 fdset, uae_u32 nfds)
+bsdsock_wait *host_wait_create()
 {
-	unsigned int i;
-	for (i = 0; i < nfds; i += 32, fdset += 4)
-		trap_put_long(ctx, fdset,0);
+	int descriptors[2];
+	if (pipe(descriptors) < 0)
+		return NULL;
+	if (fcntl(descriptors[0], F_SETFL, O_NONBLOCK) < 0 ||
+		fcntl(descriptors[1], F_SETFL, O_NONBLOCK) < 0) {
+		close(descriptors[0]);
+		close(descriptors[1]);
+		return NULL;
+	}
+	bsdsock_wait *wait = new bsdsock_wait;
+	wait->reader = descriptors[0];
+	wait->writer = descriptors[1];
+	return wait;
 }
 
-uae_u32 bsdthr_WaitSelect(SB)
+void host_wait_destroy(bsdsock_wait *wait)
 {
-	fd_set sets[3];
-	int i, s, set, a_s, max;
-	uae_u32 a_set;
-	struct timeval tv {};
-	int r;
-	TrapContext* ctx = sb->context;
-
-	int nfds = sb->nfds;
-	if (nfds > sb->dtablesize) {
-		write_log(_T("BSDSOCK: WaitSelect nfds (%d) exceeds dtablesize (%d), clamping\n"), nfds, sb->dtablesize);
-		nfds = sb->dtablesize;
-	}
-
-	BSDTRACE((_T("WaitSelect: %d 0x%x 0x%x 0x%x 0x%x 0x%x\n"), sb->nfds, sb->sets[0], sb->sets[1], sb->sets[2], sb->timeout, sb->sigmp));
-
-	if (sb->timeout)
-		BSDTRACE((_T("WaitSelect: timeout %d %d\n"), get_long(sb->timeout), get_long(sb->timeout + 4)));
-
-	FD_ZERO(&sets[0]);
-	FD_ZERO(&sets[1]);
-	FD_ZERO(&sets[2]);
-
-	/* Set up the abort socket */
-	FD_SET(sb->sockabort[0], &sets[0]);
-	FD_SET(sb->sockabort[0], &sets[2]);
-	max = sb->sockabort[0];
-
-	for (set = 0; set < 3; set++) {
-		if (sb->sets[set] != 0) {
-			a_set = sb->sets[set];
-			for (i = 0; i < nfds; i++) {
-				if (bsd_amigaside_FD_ISSET(i, a_set)) {
-					s = getsock(ctx, sb, i + 1);
-					BSDTRACE((_T("WaitSelect: AmigaSide %d set. NativeSide %d.\n"), i, s));
-					if (s == -1) {
-						write_log(_T("BSDSOCK: WaitSelect() called with invalid descriptor %d in set %d.\n"), i, set);
-					} else {
-						FD_SET(s, &sets[set]);
-						if (max < s) max = s;
-					}
-				}
-			}
-		}
-	}
-
-	max++;
-
-	if (sb->timeout) {
-		tv.tv_sec = get_long(sb->timeout);
-		tv.tv_usec = get_long(sb->timeout + 4);
-	}
-
-	BSDTRACE((_T("Select going to select\n")));
-	r = select(max, &sets[0], &sets[1], &sets[2], (sb->timeout == 0) ? NULL : &tv);
-	BSDTRACE((_T("Select returns %d, errno is %d\n"), r, errno));
-	if (r > 0) {
-		/* Socket told us to abort */
-		if (FD_ISSET(sb->sockabort[0], &sets[0])) {
-			/* read from the pipe to reset it */
-			BSDTRACE((_T("WaitSelect aborted from signal\n")));
-			r = 0;
-			for (set = 0; set < 3; set++)
-				if (sb->sets[set] != 0)
-					bsd_amigaside_FD_ZERO(sb->sets[set], nfds);
-			clearsockabort(sb);
-		}
-		else
-			/* This is perhaps slightly inefficient, but I don't care.. */
-			for (set = 0; set < 3; set++) {
-				a_set = sb->sets[set];
-				if (a_set != 0) {
-					bsd_amigaside_FD_ZERO(a_set, nfds);
-					for (i = 0; i < nfds; i++) {
-						a_s = getsock(ctx, sb, i + 1);
-						if (!(a_s < 0)) {
-							if (FD_ISSET(a_s, &sets[set])) {
-								BSDTRACE((_T("WaitSelect: NativeSide %d set. AmigaSide %d.\n"), a_s, i));
-
-								bsd_amigaside_FD_SET(i, a_set);
-							}
-						}
-					}
-				}
-			}
-	} else if (r == 0) {         /* Timeout. I think we're supposed to clear the sets.. */
-		for (set = 0; set < 3; set++)
-			if (sb->sets[set] != 0)
-				bsd_amigaside_FD_ZERO(sb->sets[set], nfds);
-	}
-	BSDTRACE((_T("WaitSelect: r=%d errno=%d\n"), r, errno));
-	return r;
+	close(wait->reader);
+	close(wait->writer);
+	delete wait;
 }
 
-void host_WaitSelect(TrapContext *ctx, SB, uae_u32 nfds, uae_u32 readfds, uae_u32 writefds, uae_u32 exceptfds, uae_u32 timeout, uae_u32 sigmp)
+void host_wait_cancel(bsdsock_wait *wait)
 {
-	uae_u32 wssigs = (sigmp) ? trap_get_long(ctx, sigmp) : 0;
-	uae_u32 sigs;
+	char byte = 1;
+	while (write(wait->writer, &byte, 1) < 0 && errno == EINTR) {}
+}
 
-	if (wssigs) {
-		trap_call_add_dreg(ctx, 0, 0);
-		trap_call_add_dreg(ctx, 1, wssigs);
-		sigs = trap_call_lib(ctx, sb->sysbase, -0x132) & wssigs; // SetSignal()
-		if (sigs) {
-			put_long (sigmp, sigs);
-			// Check for zero address -> otherwise WinUAE crashes
-			if (readfds)
-				fd_zero(ctx, readfds,nfds);
-			if (writefds)
-				fd_zero(ctx, writefds,nfds);
-			if (exceptfds)
-				fd_zero(ctx, exceptfds,nfds);
-			sb->resultval = 0;
-			bsdsocklib_seterrno (ctx, sb, 0);
-			return;
-		}
+int host_wait_poll(bsdsock_wait *wait, bsdsock_pollfd *fds,
+	unsigned int count, int milliseconds, int *error)
+{
+#ifdef __APPLE__
+	/* Darwin poll() misses TCP urgent data. Use its unbounded select ABI
+	 * with dynamically sized native bitmaps, rather than FD_SET macros. */
+	int highest = wait->reader;
+	for (unsigned int i = 0; i < count; i++)
+		highest = std::max(highest, fds[i].socket);
+	std::vector<uae_u32> sets[3];
+	for (int set = 0; set < 3; set++)
+		sets[set].resize((highest + 32) / 32);
+	sets[0][wait->reader / 32] |= 1U << (wait->reader % 32);
+	for (unsigned int i = 0; i < count; i++) {
+		fds[i].ready = 0;
+		for (int set = 0; set < 3; set++)
+			if (fds[i].events & (1U << set))
+				sets[set][fds[i].socket / 32] |= 1U << (fds[i].socket % 32);
 	}
-
-	if (nfds == 0 && wssigs == 0 && timeout == 0) {
-		/* Nothing to wait for: no sockets, no signals, no timeout */
-		if (readfds)
-			fd_zero(ctx, readfds, nfds);
-		if (writefds)
-			fd_zero(ctx, writefds, nfds);
-		if (exceptfds)
-			fd_zero(ctx, exceptfds, nfds);
-		sb->resultval = 0;
-		bsdsocklib_seterrno(ctx, sb, 0);
-		return;
+	timeval timeout = { milliseconds / 1000, (milliseconds % 1000) * 1000 };
+	int result = select(highest + 1, (fd_set*)sets[0].data(),
+		(fd_set*)sets[1].data(), (fd_set*)sets[2].data(),
+		milliseconds < 0 ? NULL : &timeout);
+	if (result < 0) {
+		*error = mapErrno(errno);
+		return *error == 4 ? -3 : -1;
 	}
-
-	sb->nfds = nfds;
-	sb->sets [0] = readfds;
-	sb->sets [1] = writefds;
-	sb->sets [2] = exceptfds;
-	sb->timeout  = timeout;
-	sb->sigmp    = wssigs;
-	sb->context  = ctx;
-	sb->action   = 5;
-
-	uae_sem_post (&sb->sem);
-
-	trap_call_add_dreg(ctx, 0, (((uae_u32)1) << sb->signal) | sb->eintrsigs | wssigs);
-	sigs = trap_call_lib(ctx, sb->sysbase, -0x13e);	// Wait()
-
-	if (sigmp)
-		trap_put_long(ctx, sigmp, sigs & wssigs);
-
-	if (sigs & wssigs) {
-		/* Received the signals we were waiting on */
-		BSDTRACE((_T("WaitSelect: got signal(s) %x\n"), sigs));
-
-
-		if (!(sigs & (((uae_u32)1) << sb->signal))) {
-			sockabort (sb);
-			WAITSIGNAL;
-			sb->resultval = 0;
-		}
-		/*
-		if (readfds)
-			fd_zero(ctx, readfds, nfds);
-		if (writefds)
-			fd_zero(ctx, writefds, nfds);
-		if (exceptfds)
-			fd_zero(ctx, exceptfds, nfds);
-		*/
-
-		bsdsocklib_seterrno (ctx, sb, 0);
-	} else if (sigs & sb->eintrsigs) {
-		/* Wait select was interrupted */
-		BSDTRACE((_T("WaitSelect: interrupted\n")));
-
-		if (!(sigs & (((uae_u32)1) << sb->signal))) {
-			sockabort (sb);
-			WAITSIGNAL;
-		}
-
-		sb->resultval = -1;
-		bsdsocklib_seterrno (ctx, sb, mapErrno (EINTR));
+	if (sets[0][wait->reader / 32] & (1U << (wait->reader % 32)))
+		return -2;
+	for (unsigned int i = 0; i < count; i++)
+		for (int set = 0; set < 3; set++)
+			if (sets[set][fds[i].socket / 32] & (1U << (fds[i].socket % 32)))
+				fds[i].ready |= 1U << set;
+	return result;
+#else
+	std::vector<struct pollfd> native(count + 1);
+	native[0].fd = wait->reader;
+	native[0].events = POLLIN;
+	for (unsigned int i = 0; i < count; i++) {
+		fds[i].ready = 0;
+		native[i + 1].fd = fds[i].socket;
+		if (fds[i].events & BSDPOLL_READ) native[i + 1].events |= POLLIN;
+		if (fds[i].events & BSDPOLL_WRITE) native[i + 1].events |= POLLOUT;
+		if (fds[i].events & BSDPOLL_EXCEPT) native[i + 1].events |= POLLPRI | POLLRDBAND;
 	}
-	clearsockabort(sb);
+	int result = poll(native.data(), (unsigned int)native.size(), milliseconds);
+	if (result < 0) {
+		*error = mapErrno(errno);
+		return *error == 4 ? -3 : -1;
+	}
+	if (native[0].revents)
+		return -2;
+	for (unsigned int i = 0; i < count; i++) {
+		int events = native[i + 1].revents;
+		if (events & POLLNVAL) {
+			*error = 9;
+			return -1;
+		}
+		if (events & (POLLIN | POLLHUP | POLLERR)) fds[i].ready |= BSDPOLL_READ;
+		if (events & (POLLOUT | POLLHUP | POLLERR)) fds[i].ready |= BSDPOLL_WRITE;
+		if (events & (POLLPRI | POLLRDBAND)) fds[i].ready |= BSDPOLL_EXCEPT;
+	}
+	return result;
+#endif
 }
 
 uae_u32 host_inet_addr(const char *text)

@@ -87,6 +87,7 @@ struct socketbase {
     void *hAsyncTask;		/* async task handle */
     void *hEvent;		/* thread event handle */
 #else
+    uae_sem_t completion;
     uae_sem_t sem;		/* semaphore to notify the socket thread of work */
     uae_thread_id thread;	/* socket thread */
     int  sockabort[2];		/* pipe used to tell the thread to abort a select */
