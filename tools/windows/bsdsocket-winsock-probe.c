@@ -44,9 +44,10 @@ int main(void)
     result = connect(client, (struct sockaddr *)&address, sizeof(address));
     fprintf(output, "refused connect: result=%d error=%d\n", result, WSAGetLastError());
     FD_ZERO(&exceptions); FD_SET(client, &exceptions);
-    timeout.tv_sec = 1; timeout.tv_usec = 0;
+    timeout.tv_sec = 10; timeout.tv_usec = 0;
     result = select(0, NULL, NULL, &exceptions, &timeout);
     fprintf(output, "refused select: result=%d ready=%d\n", result, FD_ISSET(client, &exceptions));
+    if (result != 1 || !FD_ISSET(client, &exceptions)) return 4;
     for (int i = 0; i < 3; i++) {
         error = 0; length = sizeof(error);
         result = getsockopt(client, SOL_SOCKET, SO_ERROR, (char *)&error, &length);
