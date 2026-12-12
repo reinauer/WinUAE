@@ -16913,7 +16913,7 @@ private:
 
     void saveNamedConfig()
     {
-        QString path = !configPath->text().trimmed().isEmpty() ? configPath->text().trimmed() : namedConfigPath();
+        QString path = namedConfigPath();
         path = expandedPathText(path);
         if (path.isEmpty()) {
             QMessageBox::warning(this, windowTitle(), QStringLiteral("Enter a configuration name before saving."));
