@@ -1,4 +1,4 @@
-name: Build Ubuntu 26.04 LTS DEB
+name: Build Debian and Ubuntu packages
 
 on:
   workflow_dispatch:
@@ -18,16 +18,27 @@ defaults:
     shell: bash
 
 env:
-  BUILD_DIR: ${{ github.workspace }}/build/ubuntu-26.04-deb
   DEBIAN_FRONTEND: noninteractive
 
 jobs:
-  build-ubuntu-2604-deb:
-    name: Build Ubuntu 26.04 LTS DEB
+  build-deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:26.04
+            distro: Ubuntu 26.04 LTS
+            id: ubuntu-26.04
+          - image: debian:13
+            distro: Debian 13
+            id: debian-13
+    name: Build ${{ matrix.distro }} DEB
+    env:
+      BUILD_DIR: ${{ github.workspace }}/build/${{ matrix.id }}-deb
     if: github.repository != 'tonioni/WinUAE'
     runs-on: ubuntu-24.04
     container:
-      image: ubuntu:26.04
+      image: ${{ matrix.image }}
 
     steps:
       - name: Install build dependencies
@@ -106,6 +117,12 @@ jobs:
           fi
 
           for deb in "${debs[@]}"; do
+            if [[ "${{ matrix.id }}" == debian-13 ]]; then
+              target="${deb%.deb}-debian13.deb"
+              mv "${deb}" "${target}"
+              deb="${target}"
+            fi
+            apt-get --simulate install "${deb}"
             echo "::group::$(basename "${deb}") fields"
             dpkg-deb --field "${deb}" \
               Package Version Architecture Depends Recommends
@@ -117,7 +134,9 @@ jobs:
             echo "::endgroup::"
 
             grep -Eq ' \./usr/bin/winuae$' <<<"${contents}"
-            ! grep -Eq ' \./usr/bin/winuae_unix$' <<<"${contents}"
+            if grep -Eq ' \./usr/bin/winuae_unix$' <<<"${contents}"; then
+              exit 1
+            fi
             grep -Eq ' \./usr/lib.*/winuae/plugins/qemu-uae\.so$' \
               <<<"${contents}"
 
@@ -135,6 +154,6 @@ jobs:
       - name: Upload Debian package
         uses: actions/upload-artifact@v4
         with:
-          name: WinUAE Ubuntu 26.04 LTS DEB
+          name: WinUAE ${{ matrix.distro }} DEB
           path: ${{ env.BUILD_DIR }}/*.deb
           if-no-files-found: error
