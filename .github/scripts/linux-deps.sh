@@ -37,7 +37,7 @@ case "$1" in
             apt-get install -y --no-install-recommends libdecor-0-dev libdrm-dev \
                 libegl-dev libgbm-dev libpulse-dev libudev-dev libwayland-dev \
                 libx11-dev libxcursor-dev libxext-dev libxfixes-dev libxi-dev \
-                libxkbcommon-dev libxrandr-dev libxss-dev
+                libxkbcommon-dev libxrandr-dev libxss-dev libxtst-dev libx11-xcb-dev libxcb-xfixes0-dev
             git clone --depth 1 --branch release-3.4.8 \
                 https://github.com/libsdl-org/SDL.git /tmp/SDL
             cmake -S /tmp/SDL -B /tmp/sdl-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
