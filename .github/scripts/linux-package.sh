@@ -2,6 +2,10 @@
 set -euo pipefail
 
 distro=$1
+if [[ -x /tmp/build-tools/bin/uv ]]; then
+    export PATH="$HOME/.local/bin:$PATH"
+    python3 --version
+fi
 out=$PWD/packages
 mkdir -p "$out"
 args=(-DWINUAE_LZMA_SDK_FETCH=ON -DWINUAE_UNIX_WITH_QT_DEFAULT_STYLE=ON)

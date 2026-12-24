@@ -29,6 +29,15 @@ case "$1" in
             xz-utils zlib1g-dev
         apt-get install -y --no-install-recommends 7zip ||
             apt-get install -y --no-install-recommends p7zip-full
+        # QEMU 11.2 needs Python 3.12. Keep the build interpreter
+        # separate from the distribution Python used by apt.
+        if [[ $1 == debian12 || $1 == ubuntu22.04 ]]; then
+            python3 -m venv /tmp/build-tools
+            /tmp/build-tools/bin/pip install uv==0.9.18
+            /tmp/build-tools/bin/uv python install 3.12 --default
+            # Jammy CMake predates FetchContent DOWNLOAD_EXTRACT_TIMESTAMP.
+            apt-get install -y --no-install-recommends liblua5.4-dev
+        fi
         if apt-cache show libsdl3-dev >/dev/null 2>&1; then
             apt-get install -y --no-install-recommends libsdl3-dev
         else
