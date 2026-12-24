@@ -9,6 +9,13 @@ fi
 out=$PWD/packages
 mkdir -p "$out"
 args=(-DWINUAE_LZMA_SDK_FETCH=ON -DWINUAE_UNIX_WITH_QT_DEFAULT_STYLE=ON)
+# A repack tag such as WinUAE-v6.1.0-2 must upgrade the original
+# package even when the emulator version itself has not changed.
+revision=1
+if [[ ${GITHUB_REF:-} =~ ^refs/tags/WinUAE-v[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)$ ]]; then
+    revision=${BASH_REMATCH[1]}
+    args+=("-DCPACK_DEBIAN_PACKAGE_RELEASE=$revision")
+fi
 jobs=$(nproc)
 case "$distro" in
     fedora45|tumbleweed)
@@ -16,7 +23,7 @@ case "$distro" in
             -DCMAKE_INSTALL_PREFIX=/usr "${args[@]}"
         cmake --build build --target winuae_unix_linux_package_metadata_check
         cmake --build build --parallel "$jobs"
-        (cd build && cpack -G RPM -D CPACK_RPM_PACKAGE_RELEASE="1.$distro")
+        (cd build && cpack -G RPM -D CPACK_RPM_PACKAGE_RELEASE="$revision.$distro")
         rpms=(build/*.rpm)
         [[ ${#rpms[@]} == 1 ]]
         package=${rpms[0]}

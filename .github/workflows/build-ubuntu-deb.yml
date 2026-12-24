@@ -34,6 +34,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,7 +60,7 @@ jobs:
           DISTRO: ${{ matrix.distro }}
           IMAGE: ${{ matrix.image }}
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src -e DISTRO "$IMAGE" \
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src -e DISTRO -e GITHUB_REF "$IMAGE" \
             bash -ec 'bash .github/scripts/linux-deps.sh "$DISTRO" &&
                       bash .github/scripts/linux-package.sh "$DISTRO"'
       - uses: actions/upload-artifact@v4
@@ -70,16 +71,17 @@ jobs:
 
   appimage:
     needs: plan
-    if: github.ref_type == 'tag' || inputs.target == 'all' || inputs.target == 'linux'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || inputs.target == 'all' || inputs.target == 'linux'
     uses: ./.github/workflows/build-ubuntu-appimage.yml
 
   macos:
     needs: plan
-    if: github.ref_type == 'tag' || inputs.target == 'all'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || inputs.target == 'all'
     uses: ./.github/workflows/build-macos-dmg.yml
+    secrets: inherit
 
   checksums:
-    needs: [native, appimage, macos]
+    needs: [plan, native, appimage, macos]
     if: >-
       always() && !cancelled() && needs.native.result == 'success' &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
@@ -93,7 +95,9 @@ jobs:
       - name: Check filenames and calculate SHA-256
         run: |
           cd packages
-          sha256sum -- * > ../SHA256SUMS
+          files=(*)
+          [[ ${#files[@]} == "${{ needs.plan.outputs.count }}" ]]
+          sha256sum -- "${files[@]}" > ../SHA256SUMS
           sha256sum -c ../SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:

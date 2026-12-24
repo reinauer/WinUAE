@@ -31,3 +31,7 @@ for distro, image in images.items():
 if not include:
     sys.exit(f"Unknown package target: {target}")
 print("matrix=" + json.dumps({"include": include}))
+# The release manifest must contain one file per native package,
+# two AppImages for Linux and two additional DMGs for the full set.
+extra = {"linux": 2, "all": 4}
+print(f"count={len(include) + extra.get(target, 0)}")
