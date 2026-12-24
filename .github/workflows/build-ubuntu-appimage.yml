@@ -1,7 +1,17 @@
 name: Build Ubuntu AppImage
 
 on:
+  workflow_call:
+    inputs:
+      both:
+        type: boolean
+        default: true
   workflow_dispatch:
+    inputs:
+      both:
+        description: Include the ARM64 AppImage
+        type: boolean
+        default: true
   push:
     branches:
       - master
@@ -34,9 +44,13 @@ env:
 
 jobs:
   build-ubuntu-appimage:
-    name: Build Ubuntu AppImage
+    name: Build Ubuntu AppImage (${{ matrix.arch }})
     if: github.repository != 'tonioni/WinUAE'
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.both && '["x86_64","aarch64"]' || '["x86_64"]') }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
 
     steps:
       - name: Install build dependencies
@@ -127,12 +141,6 @@ jobs:
       - name: Checkout WinUAE
         uses: actions/checkout@v4
 
-      - name: Checkout QEMU-UAE PPC plugin builder
-        uses: actions/checkout@v4
-        with:
-          repository: reinauer/uae-ppc-plugin
-          path: uae-ppc-plugin
-
       - name: Fetch SDL3 and Qt6 sources
         run: |
           set -euo pipefail
@@ -156,7 +164,7 @@ jobs:
           path: ${{ env.DEPS_PREFIX }}
           # Include the dependency-build script in the key. This invalidates
           # cached SDL/Qt prefixes when required SDL features change.
-          key: linux-appimage-deps-v3-ubuntu-24.04-sdl-${{ env.SDL3_REF }}-qt-${{ env.QTBASE_REF }}-${{ hashFiles('tools/appimage-build-deps.sh') }}
+          key: linux-appimage-deps-v3-${{ matrix.arch }}-ubuntu-24.04-sdl-${{ env.SDL3_REF }}-qt-${{ env.QTBASE_REF }}-${{ hashFiles('tools/appimage-build-deps.sh') }}
 
       - name: Build SDL3 and Qt6 from source
         if: steps.deps-cache.outputs.cache-hit != 'true'
@@ -202,7 +210,6 @@ jobs:
             --jobs "$(getconf _NPROCESSORS_ONLN)" \
             -- \
             -DCMAKE_PREFIX_PATH="${DEPS_PREFIX}" \
-            -DWINUAE_QEMU_UAE_BUILDER_DIR="${GITHUB_WORKSPACE}/uae-ppc-plugin" \
             -DWINUAE_LZMA_SDK_FETCH=ON \
             -DWINUAE_UNIX_WITH_QT_DEFAULT_STYLE=ON
 
@@ -219,6 +226,7 @@ jobs:
           fi
 
           image="${images[0]}"
+          [[ $image == *-${{ matrix.arch }}.AppImage ]]
           echo "AppImage: ${image}"
           ls -lh "${image}"
 
@@ -296,6 +304,6 @@ jobs:
       - name: Upload AppImage
         uses: actions/upload-artifact@v4
         with:
-          name: WinUAE Ubuntu AppImage
+          name: WinUAE Ubuntu AppImage ${{ matrix.arch }}
           path: ${{ env.BUILD_DIR }}/*.AppImage
           if-no-files-found: error

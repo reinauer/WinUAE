@@ -3164,6 +3164,17 @@ if(NOT APPLE)
     set(CPACK_GENERATOR "TGZ")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND CPACK_GENERATOR "DEB")
+        # Generate RPMs explicitly with cpack -G RPM. The default package
+        # target must remain usable without rpmbuild on Debian hosts.
+        set(CPACK_RPM_PACKAGE_NAME "winuae")
+        set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
+        set(CPACK_RPM_PACKAGE_LICENSE "GPL-2.0-or-later")
+        set(CPACK_RPM_PACKAGE_URL "https://www.winuae.net/")
+        set(CPACK_RPM_PACKAGE_RELOCATABLE OFF)
+        set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
+            "/usr/share/applications" "/usr/share/mime" "/usr/share/mime/packages"
+            "/usr/share/icons" "/usr/share/icons/hicolor"
+            "/usr/share/icons/hicolor/256x256" "/usr/share/icons/hicolor/256x256/apps")
         set(CPACK_DEBIAN_PACKAGE_NAME "winuae")
         set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
         set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://www.winuae.net/")
