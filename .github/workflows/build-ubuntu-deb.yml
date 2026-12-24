@@ -1,0 +1,105 @@
+name: Linux packages and release builds
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Release set or individual distribution
+        type: choice
+        default: all
+        options:
+          - all
+          - linux
+          - native
+          - ubuntu22.04
+          - ubuntu24.04
+          - ubuntu26.04
+          - ubuntu26.10
+          - debian12
+          - debian13
+          - fedora45
+          - tumbleweed
+  push:
+    branches: [master, back-to-the-roots]
+    tags: ['WinUAE-v*', 'unix_r*']
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.repository == 'reinauer/WinUAE'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          TARGET: ${{ inputs.target || (github.ref_type == 'tag' && 'all') || 'routine' }}
+        run: python3 .github/scripts/linux-matrix.py "$TARGET" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: plan
+    name: ${{ matrix.distro }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and install in the target distribution
+        env:
+          DISTRO: ${{ matrix.distro }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src -e DISTRO -e GITHUB_REF "$IMAGE" \
+            bash -ec 'bash .github/scripts/linux-deps.sh "$DISTRO" &&
+                      bash .github/scripts/linux-package.sh "$DISTRO"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinUAE ${{ matrix.distro }} ${{ matrix.arch }}
+          path: packages/*
+          if-no-files-found: error
+
+  appimage:
+    needs: plan
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || inputs.target == 'all' || inputs.target == 'linux'
+    uses: ./.github/workflows/build-ubuntu-appimage.yml
+
+  macos:
+    needs: plan
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || inputs.target == 'all'
+    uses: ./.github/workflows/build-macos-dmg.yml
+    secrets: inherit
+
+  checksums:
+    needs: [plan, native, appimage, macos]
+    if: >-
+      always() && !cancelled() && needs.native.result == 'success' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+      (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Check filenames and calculate SHA-256
+        run: |
+          cd packages
+          files=(*)
+          [[ ${#files[@]} == "${{ needs.plan.outputs.count }}" ]]
+          sha256sum -- "${files[@]}" > ../SHA256SUMS
+          sha256sum -c ../SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS
